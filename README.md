@@ -52,7 +52,36 @@ cd D:\Projects\chess-uyin\server
 ```
 
 Test: xona yaratish, qo'shilish, uchinchi o'yinchi (room_full), relay (move/state), history,
-resume (tokA/tokB), noto'g'ri token, leave — hammasi baza bilan.
+resume (tokA/tokB), noto'g'ri token, leave — hammasi baza bilan. So'ng xavfsizlik tekshiruvlari:
+katta xabar (`too_large`), yaroqsiz yurish/holat (`bad_move`/`bad_state`/`bad_relay`), xona
+almashtirish, portlash (`rate_limited`), join brute-force va create flood. Oxirida test IP
+chegarasi oynasi (30 s) tiklanishini kutadi — shundan keyin o'yin yana bemalol ulanadi.
+Render'ga qarshi: `.venv\Scripts\python.exe test_ws.py wss://anime-chess-online.onrender.com/ws`.
+
+## Xavfsizlik (himoya qatlamlari)
+
+Hozirgi holat: transport `wss://` (Render TLS), baza paroli faqat Render'ning `DATABASE_URL`
+muhit o'zgaruvchisida (repo'da yo'q), xona 6 belgili kod (32^6 ≈ 1 mlrd) + 16 belgili token bilan
+himoyalangan. Qo'shimcha himoya `app.py` ichida:
+
+| Himoya | Qiymat | Natija |
+|---|---|---|
+| Bitta ulanishdagi tezlik (token-bucket) | 30 zaxira, 10 xabar/s | `rate_limited`; 8 marta takrorlansa ulanish yopiladi |
+| Xabar hajmi | 16 KB | `too_large`, ulanish yopiladi (1009) |
+| Relay hajmi | 12 KB | `too_large`, xabar tashlab yuboriladi |
+| Yurish tekshiruvi | `ply` 0..9999 (int, bool emas), `from`/`to` 0..63, `cap_sq`, `chain_to` -1..63 | `bad_move`; baza va raqibga yetmaydi |
+| Yakun tekshiruvi | `status=="finished"`, `result` 1/-1/0, `state.fen` <= 500 belgi | `bad_state` |
+| Faqat `move`/`state` relayi | boshqa tur | `bad_relay` |
+| IP bo'yicha ulanishlar | 24 ta bir vaqtda | yangisiga `rate_limited` + yopiladi (1008) |
+| IP bo'yicha oyna (30 s) | create 6, join/resume 20, `GET /rooms/{code}` 60 | `rate_limited` |
+| Xona almashtirish | bitta soket yangi xonaga o'tsa eskisidan chiqariladi | eski raqib `peer offline` oladi |
+| Davriy tozalash (har 30 daq.) | 24 soatdan eski ochiq xonalar yopiladi, 7 kundan eskilari o'chiriladi | baza shishmaydi |
+
+Oddiy o'yinchi bu chegaralarga yetib bormaydi (bir o'yinda ~10-30 xabar, soniyada 1 tadan kam).
+Barcha xatolar mijozi uchun umumiy kod bilan qaytadi; ichki xato tafsiloti faqat server logida.
+
+Qo'shimcha tavsiyalar (Render dashboard'ida): API kalit yaratilgan bo'lsa uni o'chirish (revoke),
+PostgreSQL'ga tashqi IP kirishini cheklash (Internal only), xona kodini faqat do'stga yuborish.
 
 ## Muhit o'zgaruvchilari
 
@@ -74,7 +103,8 @@ resume (tokA/tokB), noto'g'ri token, leave — hammasi baza bilan.
 | `{"type":"leave"}` | `{"type":"left"}`, raqibga `peer offline` |
 
 Xatolar: `{"type":"error","code": ...}` — `room_not_found`, `room_full`, `room_closed`, `bad_token`,
-`bad_code`, `not_in_room`, `bad_json`, `unknown_type`, `server_error`.
+`bad_code`, `not_in_room`, `bad_json`, `unknown_type`, `server_error`, `rate_limited`, `too_large`,
+`bad_move`, `bad_state`, `bad_relay`.
 
 `move` xabari: `{"type":"move","ply":0,"move":{from,to,piece,cap_sq,captured,promo,castle,ep,double,ability?,data?},
 "chain_to":-1,"ability":{...},"runtime":{...}}` — `ability`/`runtime` yuboruvchining qobiliyat holati
