@@ -1,0 +1,22 @@
+# Render.com Blueprint: bitta web-servis (Docker) + bepul PostgreSQL.
+# Ishlatish: server/ papkasini GitHub'ga repo qilib yuklang, Render'da
+# "New > Blueprint" orqali shu repo'ni tanlang.
+services:
+  - type: web
+    name: anime-chess-online
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    plan: free
+    healthCheckPath: /
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: anime-chess-online-db
+          property: connectionString
+
+databases:
+  - name: anime-chess-online-db
+    plan: free
+    databaseName: anime_chess_online
+    user: ach_online
