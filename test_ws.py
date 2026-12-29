@@ -65,6 +65,7 @@ async def main() -> None:
         check("create -> room (seat 0, 6 belgili kod, full)",
               room_a.get("seat") == 0 and len(code) == 6 and room_a.get("mode") == "full", str(room_a))
         check("token qaytarildi", room_a.get("token") == "tokA")
+        check("eski uslub create (rangsiz) -> host oq", room_a.get("color") == "white", str(room_a))
 
         # 3) noto'g'ri kod
         async with websockets.connect(URL) as x:
@@ -85,6 +86,7 @@ async def main() -> None:
             check("join -> room (seat 1, raqib HOST, kichik harfli kod qabul qilindi)",
                   room_b.get("seat") == 1 and room_b.get("opponent") == "HOST" and room_b.get("code") == code,
                   str(room_b))
+            check("guest rangi — host oq bo'lsa qora", room_b.get("color") == "black", str(room_b.get("color")))
             peer_a = await recv_type(a, "peer")
             check("host 'peer online' xabarini oldi",
                   peer_a.get("online") is True and peer_a.get("name") == "GUEST", str(peer_a))
@@ -164,15 +166,19 @@ async def main() -> None:
 
         # 13) relay mazmuni tekshiriladi: yaroqsiz ma'lumot bazaga yozilmaydi va raqibga ketmaydi
         async with websockets.connect(URL) as h:
-            await send(h, {"type": "create", "name": "SEC", "token": "tokH", "mode": "classic"})
+            await send(h, {"type": "create", "name": "SEC", "token": "tokH", "mode": "classic", "color": "black"})
             rh = await recv_type(h, "room")
             rcode = rh.get("code", "")
             check("xavfsizlik xonasi yaratildi", rh.get("seat") == 0 and len(rcode) == 6, str(rh))
+            check("host qora tanladi + classic rejim -> color black, mode classic",
+                  rh.get("color") == "black" and rh.get("mode") == "classic", str(rh))
             async with websockets.connect(URL) as g:
                 await send(g, {"type": "join", "code": rcode, "name": "SECG", "token": "tokG"})
                 rg = await recv_type(g, "room")
                 await recv_type(h, "peer")
                 check("xavfsizlik xonasiga guest qo'shildi", rg.get("seat") == 1, str(rg))
+                check("host qora bo'lsa mehmon oq oladi + mode classic",
+                      rg.get("color") == "white" and rg.get("mode") == "classic", str(rg))
 
                 await send(h, {"type": "relay", "data": {"type": "move", "ply": 0, "move": {"from": 52, "to": 99}}})
                 err = await recv_type(h, "error")
@@ -224,13 +230,15 @@ async def main() -> None:
                 check("toza yurish keyin ham o'tadi", got.get("data", {}).get("ply") == 0, str(got))
 
                 # 14) bitta soket boshqa xonaga o'tsa — eskisidan chiqariladi, eski raqib 'peer offline' oladi
-                await send(h, {"type": "create", "name": "SEC2", "token": "tokH2", "mode": "full"})
+                await send(h, {"type": "create", "name": "SEC2", "token": "tokH2", "mode": "full", "color": "random"})
                 r2 = await recv_type(h, "room")
                 peer_g = await recv_type(g, "peer")
                 check("xona almashtirganda eski raqib 'peer offline' oldi",
                       peer_g.get("online") is False and peer_g.get("seat") == 0, str(peer_g))
                 check("yangi xona yaratildi (boshqa kod)",
                       r2.get("seat") == 0 and len(r2.get("code", "")) == 6 and r2.get("code") != rcode, str(r2))
+                check("random rang -> white yoki black qilib qaytdi",
+                      r2.get("color") in ("white", "black"), str(r2.get("color")))
 
     # ---------------- TEZLIK CHEGARASI (rate limit) ----------------
     print("--- tezlik chegarasi ---")
