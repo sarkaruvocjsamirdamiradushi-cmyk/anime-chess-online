@@ -154,6 +154,145 @@ async def main() -> None:
             peer_a = await recv_type(a, "peer")
             check("guest ketgach host 'peer offline' oldi", peer_a.get("online") is False, str(peer_a))
 
+        # ---------------- XAVFSIZLIK TEKSHIRUVLARI ----------------
+        print("--- xavfsizlik ---")
+        # 12) haddan tashqari katta xabar -> too_large va ulanish yopiladi
+        async with websockets.connect(URL, max_size=None) as big:
+            await big.send(json.dumps({"type": "ping", "pad": "x" * 20000}))
+            err = await recv_type(big, "error")
+            check("katta xabar (20 KB) -> too_large", err.get("code") == "too_large", str(err))
+
+        # 13) relay mazmuni tekshiriladi: yaroqsiz ma'lumot bazaga yozilmaydi va raqibga ketmaydi
+        async with websockets.connect(URL) as h:
+            await send(h, {"type": "create", "name": "SEC", "token": "tokH", "mode": "classic"})
+            rh = await recv_type(h, "room")
+            rcode = rh.get("code", "")
+            check("xavfsizlik xonasi yaratildi", rh.get("seat") == 0 and len(rcode) == 6, str(rh))
+            async with websockets.connect(URL) as g:
+                await send(g, {"type": "join", "code": rcode, "name": "SECG", "token": "tokG"})
+                rg = await recv_type(g, "room")
+                await recv_type(h, "peer")
+                check("xavfsizlik xonasiga guest qo'shildi", rg.get("seat") == 1, str(rg))
+
+                await send(h, {"type": "relay", "data": {"type": "move", "ply": 0, "move": {"from": 52, "to": 99}}})
+                err = await recv_type(h, "error")
+                check("noto'g'ri manzil (to=99) -> bad_move", err.get("code") == "bad_move", str(err))
+
+                await send(h, {"type": "relay", "data": {"type": "move", "ply": 100000, "move": {"from": 52, "to": 36}}})
+                err = await recv_type(h, "error")
+                check("ply=100000 -> bad_move", err.get("code") == "bad_move", str(err))
+
+                await send(h, {"type": "relay", "data": {"type": "move", "ply": True, "move": {"from": 52, "to": 36}}})
+                err = await recv_type(h, "error")
+                check("ply=True (bool) -> bad_move", err.get("code") == "bad_move", str(err))
+
+                await send(h, {"type": "relay", "data": {"type": "move", "ply": 0, "move": {"from": 52, "to": 36, "cap_sq": 70}}})
+                err = await recv_type(h, "error")
+                check("cap_sq=70 -> bad_move", err.get("code") == "bad_move", str(err))
+
+                await send(h, {"type": "relay", "data": {"type": "state", "status": "finished", "result": "hack", "state": {"fen": "x"}}})
+                err = await recv_type(h, "error")
+                check("noto'g'ri natija (result='hack') -> bad_state", err.get("code") == "bad_state", str(err))
+
+                await send(h, {"type": "relay", "data": {"type": "state", "status": "playing", "result": "1", "state": {"fen": "x"}}})
+                err = await recv_type(h, "error")
+                check("status='playing' -> bad_state", err.get("code") == "bad_state", str(err))
+
+                await send(h, {"type": "relay", "data": {"type": "eval", "cmd": "1+1"}})
+                err = await recv_type(h, "error")
+                check("notanish relay turi -> bad_relay", err.get("code") == "bad_relay", str(err))
+
+                await send(h, {"type": "relay", "data": {"type": "move", "ply": 0, "move": {"from": 52, "to": 36}, "pad": "y" * 13000}})
+                err = await recv_type(h, "error")
+                check("relay 13 KB (xabar 16 KB dan kichik) -> too_large", err.get("code") == "too_large", str(err))
+
+                leaked = False
+                try:
+                    await recv(g, 0.8)
+                    leaked = True
+                except asyncio.TimeoutError:
+                    pass
+                check("yaroqsiz relaylarning hech biri raqibga yetmadi", not leaked)
+
+                await send(g, {"type": "history"})
+                hist = await recv_type(g, "history")
+                check("yaroqsiz yurishlar bazaga yozilmadi", hist.get("moves") == [], str(hist))
+
+                # toza yurish endi ham o'tadi
+                await send(h, {"type": "relay", "data": {"type": "move", "ply": 0, "move": {"from": 52, "to": 36}, "chain_to": -1}})
+                got = await recv_type(g, "relay")
+                check("toza yurish keyin ham o'tadi", got.get("data", {}).get("ply") == 0, str(got))
+
+                # 14) bitta soket boshqa xonaga o'tsa — eskisidan chiqariladi, eski raqib 'peer offline' oladi
+                await send(h, {"type": "create", "name": "SEC2", "token": "tokH2", "mode": "full"})
+                r2 = await recv_type(h, "room")
+                peer_g = await recv_type(g, "peer")
+                check("xona almashtirganda eski raqib 'peer offline' oldi",
+                      peer_g.get("online") is False and peer_g.get("seat") == 0, str(peer_g))
+                check("yangi xona yaratildi (boshqa kod)",
+                      r2.get("seat") == 0 and len(r2.get("code", "")) == 6 and r2.get("code") != rcode, str(r2))
+
+    # ---------------- TEZLIK CHEGARASI (rate limit) ----------------
+    print("--- tezlik chegarasi ---")
+    # 15) bitta ulanishdan portlash: 60 ta ping -> rate_limited, keyin ulanish yopiladi
+    async with websockets.connect(URL) as f:
+        for _ in range(60):
+            try:
+                await f.send(json.dumps({"type": "ping"}))
+            except websockets.ConnectionClosed:
+                break
+        got_rl = False
+        closed = False
+        for _ in range(150):
+            try:
+                msg = await recv(f, 5.0)
+            except websockets.ConnectionClosed:
+                closed = True
+                break
+            if msg.get("type") == "error" and msg.get("code") == "rate_limited":
+                got_rl = True
+        check("portlash (60 ta ping) -> rate_limited", got_rl)
+        check("portlashdan keyin ulanish yopildi", closed)
+
+    window_active = False
+    # 16) join brute-force: noto'g'ri kodlarni ketma-ket ko'p urinish -> rate_limited
+    async with websockets.connect(URL) as bf:
+        limited_join = False
+        not_found = 0
+        for i in range(30):
+            ch = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"[i % 32]
+            await send(bf, {"type": "join", "code": "ZZZZZ" + ch, "name": "BF", "token": "bf" + str(i)})
+            msg = await recv_type(bf, "error")
+            if msg.get("code") == "rate_limited":
+                limited_join = True
+                break
+            if msg.get("code") in ("room_not_found", "room_closed"):
+                not_found += 1
+        window_active = window_active or limited_join
+        check("join brute-force -> rate_limited", limited_join and not_found > 0, f"not_found={not_found}")
+
+        # 17) create flood: xona yaratishni ketma-ket ko'p marta so'rash -> rate_limited
+        limited_create = False
+        created = 0
+        for i in range(12):
+            try:
+                await send(bf, {"type": "create", "name": "FL", "token": "fl" + str(i), "mode": "full"})
+                msg = await recv(bf, 8.0)
+            except websockets.ConnectionClosed:
+                break
+            if msg.get("type") == "error" and msg.get("code") == "rate_limited":
+                limited_create = True
+                break
+            if msg.get("type") == "room":
+                created += 1
+        window_active = window_active or limited_create
+        check("create flood -> rate_limited", limited_create, f"created={created}")
+
+    if window_active:
+        # IP oynasi (30 s) tiklanishini kutamiz — keyingi o'yinlar bloklanmasligi uchun.
+        print("  ... IP chegarasi oynasi tiklanishi kutilmoqda (31 s)")
+        await asyncio.sleep(31.0)
+
     print(f"=== NATIJA: {passed} o'tdi, {failed} xato ===")
     sys.exit(1 if failed else 0)
 
