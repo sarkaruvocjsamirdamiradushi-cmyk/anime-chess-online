@@ -8,10 +8,12 @@ Muhit o'zgaruvchilari:
     PORT          — hosting uchun (Render/Railway kabi xizmatlar beradi)
 
 Protokol (JSON matn, /ws):
-  C->S  {"type":"create","name","token","mode":"full"}
-        <- {"type":"room","code","seat":0,"token","name","mode","status"}
+  C->S  {"type":"create","name","token","mode":"full","color":"white|black|random"}
+        <- {"type":"room","code","seat":0,"token","name","mode","status","color":"white|black"}
+            (mode: "full" = Anime Chess, "classic" = Classic Chess; color — SHU o'yinchining rangi;
+             eski mijoz color yubormasa — host oq, mehmon qora)
   C->S  {"type":"join","code","name","token"}
-        <- {"type":"room","code","seat":1,"token","name","mode","status","opponent","moves":[...]}
+        <- {"type":"room","code","seat":1,"token","name","mode","status","color","opponent","moves":[...]}
             raqibga {"type":"peer","online":true,"seat":1,"name"}
   C->S  {"type":"resume","code","token"}      (qayta ulanish)
         <- {"type":"room",...,"moves":[...]}
@@ -54,6 +56,7 @@ DATABASE_URL = os.environ.get(
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 CODE_LEN = 6
 VALID_MODES = ("full", "classic")
+VALID_COLORS = ("white", "black", "random")
 
 # --- Himoya chegaralari (oddiy o'yinchi hech qachon yetib bormaydi, faqat bot/flood uchun) ---
 MAX_MSG_BYTES = 16 * 1024          # bitta kelgan WebSocket xabarining eng katta hajmi
@@ -78,6 +81,7 @@ SCHEMA = [
         mode TEXT NOT NULL DEFAULT 'full',
         host_name TEXT NOT NULL DEFAULT '',
         host_token TEXT NOT NULL DEFAULT '',
+        host_color TEXT NOT NULL DEFAULT 'white',
         guest_name TEXT,
         guest_token TEXT,
         state JSONB,
@@ -98,6 +102,8 @@ SCHEMA = [
     )
     """,
     "CREATE INDEX IF NOT EXISTS moves_code_idx ON moves(code, ply)",
+    # eski bazalar uchun: host rangini qo'shamiz (mavjud xonalar — host oq)
+    "ALTER TABLE rooms ADD COLUMN IF NOT EXISTS host_color TEXT NOT NULL DEFAULT 'white'",
 ]
 
 
@@ -129,15 +135,32 @@ def init_db() -> None:
     _db_cleanup()
 
 
-def _db_create_room(name: str, token: str, mode: str) -> str:
+def _resolve_host_color(raw) -> str:
+    """create'dagi "color": white | black | random (random shu yerda hal qilinadi).
+    Ko'rsatilmagan/notanish — "white" (eski mijozlar bilan moslik: host oq, mehmon qora)."""
+    c = str(raw or "white").strip().lower()
+    if c == "random":
+        return secrets.choice(("white", "black"))
+    if c == "black":
+        return "black"
+    return "white"
+
+
+def _seat_color(host_color: str, seat: int) -> str:
+    """Xonadagi o'rindiq (0 = host, 1 = mehmon) rangini qaytaradi."""
+    host_is_white = host_color != "black"
+    return "white" if (host_is_white == (seat == 0)) else "black"
+
+
+def _db_create_room(name: str, token: str, mode: str, host_color: str = "white") -> str:
     with _connect() as conn:
         for _ in range(25):
             code = "".join(secrets.choice(CODE_ALPHABET) for _ in range(CODE_LEN))
             try:
                 conn.execute(
-                    "INSERT INTO rooms(code, status, mode, host_name, host_token) "
-                    "VALUES (%s, 'waiting', %s, %s, %s)",
-                    (code, mode, name, token),
+                    "INSERT INTO rooms(code, status, mode, host_name, host_token, host_color) "
+                    "VALUES (%s, 'waiting', %s, %s, %s, %s)",
+                    (code, mode, name, token, host_color),
                 )
                 conn.commit()
                 return code
@@ -516,13 +539,14 @@ async def _ws_session(ws: WebSocket, ip: str) -> None:
                     mode = str(msg.get("mode") or "full")
                     if mode not in VALID_MODES:
                         mode = "full"
-                    new_code = await asyncio.to_thread(_db_create_room, nm, tk, mode)
+                    host_color = _resolve_host_color(msg.get("color"))
+                    new_code = await asyncio.to_thread(_db_create_room, nm, tk, mode, host_color)
                     await detach_current()
                     name, token, code, seat = nm, tk, new_code, 0
                     hub.attach(code, seat, ws)
                     await _send(ws, {
                         "type": "room", "code": code, "seat": seat, "token": token,
-                        "name": name, "mode": mode, "status": "waiting",
+                        "name": name, "mode": mode, "status": "waiting", "color": host_color,
                     })
                 elif mtype == "join":
                     if not guard.allow(ip, "join", JOIN_LIMIT):
@@ -550,6 +574,7 @@ async def _ws_session(ws: WebSocket, ip: str) -> None:
                     await _send(ws, {
                         "type": "room", "code": code, "seat": seat, "token": token,
                         "name": name, "mode": row["mode"], "status": row["status"],
+                        "color": _seat_color(row["host_color"], seat),
                         "opponent": opponent, "opponent_online": opponent_online,
                         "moves": moves,
                     })
@@ -583,6 +608,7 @@ async def _ws_session(ws: WebSocket, ip: str) -> None:
                     await _send(ws, {
                         "type": "room", "code": code, "seat": seat, "token": token,
                         "name": name, "mode": row["mode"], "status": row["status"],
+                        "color": _seat_color(row["host_color"], seat),
                         "opponent": opponent,
                         "opponent_online": hub.other(code, seat) is not None and bool(opponent),
                         "moves": moves,
