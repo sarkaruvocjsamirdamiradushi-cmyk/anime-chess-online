@@ -83,7 +83,8 @@ Xatolar: `{"type":"error","code": ...}` — `room_not_found`, `room_full`, `room
 ## Mijoz sozlamasi
 
 O'yin server manzilini shu tartibda oladi: `ACH_ONLINE_URL` muhit o'zgaruvchisi -> `user://online.cfg`
-(`[server] url="wss://..."`) -> `ws://127.0.0.1:8765/ws`.
+(`[server] url="wss://..."`) -> standart `wss://anime-chess-online.onrender.com/ws` (Render).
+Lokal server bilan sinash uchun lobbidagi maydonga `ws://127.0.0.1:8765/ws` yozing.
 
 Onlayn lobbida (PLAY -> ONLINE) yuqorida **Server manzili** maydoni bor: u yerda manzilni o'zgartirib
 "Xona yaratish" yoki "Xonaga qo'shilish" bosilsa, u normallashtiriladi (`https://` -> `wss://`,
@@ -92,6 +93,22 @@ shu manzilni ham yuboring (masalan `wss://anime-chess-online.onrender.com/ws`) �
 qo'shilsa bo'ldi. Maydon bo'sh qoldirilsa standart manzil ishlatiladi.
 
 ## Hostingga chiqarish
+
+**Hozirgi holat (allaqachon ishga tushirilgan):** server Render.com'da (Frankfurt, bepul tarif)
+ishlayapti:
+
+- WebSocket manzili (o'yinda standart): `wss://anime-chess-online.onrender.com/ws`
+- Health: `https://anime-chess-online.onrender.com/`
+- Baza: Render PostgreSQL 16 (Frankfurt, `anime-chess-online-db`), `DATABASE_URL` servisning
+  muhit o'zgaruvchisida (Render ichki ulanish satri; repo'da parol yo'q).
+- Repo: `https://github.com/sarkaruvocjsamirdamiradushi-cmyk/anime-chess-online` (Render shu repo'dan
+  Docker orqali quriladi, `main` ga push bo'lsa avtomatik qayta deploy bo'ladi).
+- Tekshirish: `.venv\Scripts\python.exe test_ws.py wss://anime-chess-online.onrender.com/ws`.
+
+Render o'ziga xosliklari: bepul servis 15 daqiqa harakatsizlikdan keyin uxlaydi (keyingi birinchi
+ulanish 30-60 soniya kutadi; o'yin mijozi buni kutadi), bepul baza muddati ~30 kun (Render ogohlantiradi
+va uzaytirish/yangilash mumkin). Render proksisi mijoz uzilganini serverga ~10 soniyada yetkazadi —
+shuning uchun raqib to'satdan chiqib ketsa "uzildi" holati ~10 soniyada ko'rinadi (test shunga mos).
 
 Serverda `Dockerfile`, `render.yaml` (Render Blueprint), `Procfile` va `PORT` qo'llab-quvvatlash bor.
 Bitta jarayon (worker) yetarli: ulanishlar xotirada (`Hub`) saqlanadi, shuning uchun bir nechta worker
