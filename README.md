@@ -51,7 +51,7 @@ cd D:\Projects\chess-uyin\server
 .\.venv\Scripts\python.exe test_ws.py
 ```
 
-Test: xona yaratish, qo'shilish, uchinchi o'yinchi (room_full), relay (move/state), history,
+Test: xona yaratish (rejim + rang, jumladan random), qo'shilish, uchinchi o'yinchi (room_full), relay (move/state), history,
 resume (tokA/tokB), noto'g'ri token, leave — hammasi baza bilan. So'ng xavfsizlik tekshiruvlari:
 katta xabar (`too_large`), yaroqsiz yurish/holat (`bad_move`/`bad_state`/`bad_relay`), xona
 almashtirish, portlash (`rate_limited`), join brute-force va create flood. Oxirida test IP
@@ -94,9 +94,16 @@ PostgreSQL'ga tashqi IP kirishini cheklash (Internal only), xona kodini faqat do
 
 | C -> S | Javob |
 |---|---|
-| `{"type":"create","name","token","mode":"full"}` | `room` (code, seat 0, token), raqibga `peer online` |
-| `{"type":"join","code","name","token"}` | `room` (seat 1, opponent, moves), raqibga `peer online` |
-| `{"type":"resume","code","token"}` | `room` (moves bilan), raqibga `peer online` |
+| `{"type":"create","name","token","mode":"full","color":"white"}` | `room` (code, seat 0, token, mode, color), raqibga `peer online` |
+| `{"type":"join","code","name","token"}` | `room` (seat 1, mode, color, opponent, moves), raqibga `peer online` |
+| `{"type":"resume","code","token"}` | `room` (mode, color, moves bilan), raqibga `peer online` |
+
+Rejim va rang: `mode` — `"full"` (Anime Chess: qobiliyatlar bilan) yoki `"classic"` (Classic Chess,
+oddiy shaxmat); ikkalasi ham `room` xabarida qaytadi, mehmon ham xuddi shu rejimni oladi.
+`create` dagi `color` — xona egasining rangi: `"white"` | `"black"` | `"random"` (random ni server
+tanlaydi); `room` xabaridagi `color` esa SHU o'yinchining rangi (`"white"` | `"black"`). Eski mijoz
+`color` yubormasa — host oq, mehmon qora. `host_color` ustuni `rooms` jadvalida saqlanadi
+(mavjud bazalarga `ALTER TABLE ... IF NOT EXISTS` bilan qo'shiladi).
 | `{"type":"relay","data":{...}}` | raqibga `{"type":"relay","data":{...}}`; `data.type=="move"` -> `moves` jadvaliga, `data.type=="state"` -> `rooms.state/status/result` |
 | `{"type":"history"}` | `{"type":"history","moves":[...]}` |
 | `{"type":"ping"}` | `{"type":"pong"}` |
