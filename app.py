@@ -26,11 +26,12 @@ Protokol (JSON matn, /ws):
 
   --- Rasmiy akkaunt + Bounty + tezkor o'yin (qo'shimcha, eski mijozlarga ta'sir qilmaydi) ---
   C->S  {"type":"account","token"?,"name"?}
-        <- {"type":"account","account_id","token","name","bounty","wins","losses","draws","title"}
+        <- {"type":"account","account_id","token","name","bounty","peak_bounty","wins","losses","draws","title"}
+           (title — peak_bounty bo'yicha: unvon Bounty tushganda ham saqlanadi)
   C->S  {"type":"result","match_id":<xona kodi>,"outcome":"win|loss|draw|timeout_win","pgn"?}
         <- {"type":"result_waiting","match_id"}                  (faqat birinchi da'vo)
         <- {"type":"result_confirmed","match_id","account_id","outcome","delta","before","bounty",
-            "wins","losses","draws","opponent","opponent_bounty","mode","title"}
+            "peak_bounty","wins","losses","draws","opponent","opponent_bounty","mode","title"}
             (ikkala tomon da'volari mos kelgach; Bounty bir tranzaksiyada, match_id takrorlanmaydi)
         <- {"type":"result_disputed","match_id"}                 (da'volar mos emas — Bounty o'zgarmaydi)
         <- {"type":"error","code":"no_account|bad_match|bad_result|already_claimed|not_in_room"}
@@ -155,6 +156,7 @@ SCHEMA = [
         token TEXT NOT NULL UNIQUE,
         name TEXT NOT NULL DEFAULT 'PLAYER',
         bounty INT NOT NULL DEFAULT 100,
+        peak_bounty INT NOT NULL DEFAULT 100,
         wins INT NOT NULL DEFAULT 0,
         losses INT NOT NULL DEFAULT 0,
         draws INT NOT NULL DEFAULT 0,
@@ -164,6 +166,10 @@ SCHEMA = [
         last_seen TIMESTAMPTZ NOT NULL DEFAULT now()
     )
     """,
+    # Eng yuqori (peak) Bounty — unvon va ramka Bounty tushganda ham saqlanib qoladi.
+    # Eski akkauntlar uchun: peak hozirgi Bounty dan kam bo'lmasin (bir marta to'ldiriladi).
+    "ALTER TABLE accounts ADD COLUMN IF NOT EXISTS peak_bounty INT NOT NULL DEFAULT 100",
+    "UPDATE accounts SET peak_bounty = bounty WHERE peak_bounty < bounty",
     # Bounty o'zgarishlari tarixi (tranzaksiya jurnali). (account_id, match_id) UNIKAL —
     # bitta o'yin uchun ikki marta mukofot berilmaydi.
     """
@@ -404,11 +410,13 @@ def bounty_delta(bounty: int, outcome: str) -> int:
 
 
 def _account_public(row: dict) -> dict:
+    bounty = int(row["bounty"])
+    peak = max(bounty, int(row.get("peak_bounty") or 0))
     return {
         "account_id": row["account_id"], "token": row["token"], "name": row["name"],
-        "bounty": int(row["bounty"]), "wins": int(row["wins"]),
+        "bounty": bounty, "peak_bounty": peak, "wins": int(row["wins"]),
         "losses": int(row["losses"]), "draws": int(row["draws"]),
-        "title": title_code(int(row["bounty"])),
+        "title": title_code(peak),
     }
 
 
@@ -487,14 +495,15 @@ def _db_result_payload(conn, code: str, seat: int, room: dict, m: dict) -> dict 
     opp_row = None
     if opp_acc:
         opp_row = conn.execute("SELECT bounty FROM accounts WHERE account_id = %s", (opp_acc,)).fetchone()
+    peak = max(int(arow["bounty"]), int(tx["after"]), int(arow.get("peak_bounty") or 0))
     return {
         "type": "result_confirmed", "match_id": code, "account_id": acc,
         "outcome": tx["result"], "delta": int(tx["delta"]), "before": int(tx["before"]),
-        "after": int(tx["after"]), "bounty": int(arow["bounty"]),
+        "after": int(tx["after"]), "bounty": int(arow["bounty"]), "peak_bounty": peak,
         "wins": int(arow["wins"]), "losses": int(arow["losses"]), "draws": int(arow["draws"]),
         "opponent": (room.get("guest_name") or "") if seat == 0 else (room.get("host_name") or ""),
         "opponent_bounty": int(opp_row["bounty"]) if opp_row else 0,
-        "mode": m["mode"], "title": title_code(int(arow["bounty"])),
+        "mode": m["mode"], "title": title_code(peak),
     }
 
 
@@ -608,9 +617,9 @@ def _db_result_claim(code: str, seat: int, outcome: str, pgn: str) -> dict:
             if tx is not None:
                 stat = {"win": "wins", "timeout_win": "wins", "loss": "losses", "draw": "draws"}[side_out]
                 conn.execute(
-                    f"UPDATE accounts SET bounty = %s, {stat} = {stat} + 1, updated_at = now() "
-                    "WHERE account_id = %s",
-                    (after, side_acc),
+                    f"UPDATE accounts SET bounty = %s, peak_bounty = GREATEST(peak_bounty, %s), "
+                    f"{stat} = {stat} + 1, updated_at = now() WHERE account_id = %s",
+                    (after, after, side_acc),
                 )
         conn.execute(
             "UPDATE matches SET status = 'confirmed', settled_at = now() WHERE code = %s", (code,)
