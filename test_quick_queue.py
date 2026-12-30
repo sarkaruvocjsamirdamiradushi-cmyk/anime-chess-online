@@ -28,9 +28,11 @@ class FakeWS:
     pass
 
 
-def mk(ws, acc: str, bounty: int, mode: str = "full", joined: float = 0.0) -> dict:
+def mk(ws, acc: str, bounty: int, mode: str = "full", joined: float = 0.0,
+       time_control: str = "") -> dict:
     return {"sess": app.Session(ws, "127.0.0.1"), "account_id": acc, "token": "a" * 16,
-            "name": acc, "mode": mode, "bounty": bounty, "joined_at": joined}
+            "name": acc, "mode": mode, "time_control": time_control,
+            "bounty": bounty, "joined_at": joined}
 
 
 def test_bounty_rules() -> None:
@@ -78,6 +80,16 @@ def test_clean_token() -> None:
     check("bo'sh/None token rad etiladi", app._clean_token("") == "" and app._clean_token(None) == "")
 
 
+def test_clean_time_control() -> None:
+    print("--- Vaqt rejimi tekshiruvi ---")
+    check("6 ta vaqt rejimi qabul qilinadi",
+          all(app._clean_time_control(x) == x for x in app.VALID_TIME_CONTROLS)
+          and len(app.VALID_TIME_CONTROLS) == 6)
+    check("notanish/bo'sh vaqt = cheksiz ('')",
+          app._clean_time_control("hack") == "" and app._clean_time_control("rapid_10 ")
+          == "rapid_10" and app._clean_time_control(None) == "" and app._clean_time_control("") == "")
+
+
 def test_quick_queue() -> None:
     print("--- Tezkor o'yin navbati ---")
     q = app.QuickQueue()
@@ -93,6 +105,17 @@ def test_quick_queue() -> None:
     check("bir xil akkaunt o'zi bilan moslashmaydi", q.best_match(mk(FakeWS(), "A60", 60), 0.0) is None)
     check("turli rejim moslashmaydi (full vs classic)",
           q.best_match(mk(FakeWS(), "AX", 300, mode="classic"), 0.0) is None)
+    # Vaqt rejimi ham mos bo'lishi shart (bo'sh = cheksiz)
+    check("vaqt rejimi mos emas (cheksiz vs rapid_10_5) -> raqib yo'q",
+          q.best_match(mk(FakeWS(), "AT1", 300, time_control="rapid_10_5"), 0.0) is None)
+    q3 = app.QuickQueue()
+    w_blitz = mk(FakeWS(), "AB1", 100, time_control="blitz_3_2")
+    w_inf = mk(FakeWS(), "AI1", 100)
+    q3.waiting = [w_blitz, w_inf]
+    check("vaqt rejimi bir xil bo'lsa moslashadi (blitz_3_2)",
+          q3.best_match(mk(FakeWS(), "AB2", 100, time_control="blitz_3_2"), 0.0) is w_blitz)
+    check("cheksiz vaqt faqat cheksiz bilan moslashadi",
+          q3.best_match(mk(FakeWS(), "AI2", 100), 0.0) is w_inf)
     # Diapazon vaqt bilan kengayadi: 60 sekund kutgan 60-Bounty o'yinchi 200 farqni ham qamraydi
     check("band(0 s) = 100", q.band_for(w60, 0.0) == 100.0)
     check("band(5 s) = 150", q.band_for(w60, 5.0) == 150.0)
@@ -117,6 +140,43 @@ def test_quick_queue() -> None:
     q.remove_account("DUP")
     q.waiting.append(w)
     check("qayta navbatga turish eski yozuvni almashtiradi (bitta yozuv)", len(q.waiting) == 1)
+
+
+def test_proxy_ip_and_prune() -> None:
+    print("--- Proksi orqasidagi IP va navbatni tozalash (o'lik sessiyalar) ---")
+    from starlette.websockets import WebSocketState
+
+    class Req:
+        def __init__(self, headers=None, host="10.0.0.1"):
+            self.headers = headers if headers is not None else {}
+            self.client = type("C", (), {"host": host})()
+
+    check("X-Forwarded-For: OXIRGI qiymat (proksi qo'shgani) olinadi, birinchisiga ishonilmaydi",
+          app._client_ip(Req({"x-forwarded-for": "1.2.3.4, 203.0.113.7"})) == "203.0.113.7")
+    check("X-Forwarded-For bo'sh bo'lsa X-Real-IP ishlatiladi",
+          app._client_ip(Req({"x-real-ip": "198.51.100.9", "x-forwarded-for": " , "})) == "198.51.100.9")
+    check("sarlavhalar bo'lmasa client.host qoladi", app._client_ip(Req(None, "10.0.0.1")) == "10.0.0.1")
+    check("headers=None bo'lsa ham xato bermaydi",
+          app._client_ip(type("W", (), {"headers": None,
+                                        "client": type("C", (), {"host": "10.0.0.2"})()})()) == "10.0.0.2")
+
+    class LiveWS:
+        client_state = WebSocketState.CONNECTED
+        application_state = WebSocketState.CONNECTED
+
+    class DeadWS:
+        client_state = WebSocketState.CONNECTED
+        application_state = WebSocketState.DISCONNECTED
+
+    q = app.QuickQueue()
+    live, dead, plain = mk(LiveWS(), "LIVE", 100), mk(DeadWS(), "DEAD", 100), mk(FakeWS(), "PLAIN", 100)
+    q.waiting = [live, dead, plain]
+    q.prune()
+    check("prune o'lik (uzilgan) sessiyani navbatdan chiqaradi",
+          dead not in q.waiting and [e["account_id"] for e in q.waiting] == ["LIVE", "PLAIN"])
+    q.waiting = [dead]
+    q.prune()
+    check("prune dan keyin o'lik sessiya bilan juftlashmaydi", q.best_match(mk(LiveWS(), "NEW", 100), 0.0) is None)
 
 
 def test_leaderboard_rules() -> None:
@@ -162,7 +222,9 @@ def main() -> None:
     test_titles()
     test_agree_pairs()
     test_clean_token()
+    test_clean_time_control()
     test_quick_queue()
+    test_proxy_ip_and_prune()
     test_leaderboard_rules()
     print(f"=== NATIJA: {passed} o'tdi, {failed} xato ===")
     sys.exit(1 if failed else 0)
