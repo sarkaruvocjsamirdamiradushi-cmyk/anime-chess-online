@@ -5,6 +5,7 @@ Ishga tushirish (server kerak emas, DB kerak emas):
 """
 from __future__ import annotations
 
+import json
 import sys
 
 import app
@@ -118,6 +119,43 @@ def test_quick_queue() -> None:
     check("qayta navbatga turish eski yozuvni almashtiradi (bitta yozuv)", len(q.waiting) == 1)
 
 
+def test_leaderboard_rules() -> None:
+    print("--- Leaderboard qoidalari (davrlar, tartib, token yo'q) ---")
+    check("davrlar: daily/weekly/monthly/yearly -> day/week/month/year",
+          app.LEADERBOARD_PERIODS == {"daily": "day", "weekly": "week", "monthly": "month", "yearly": "year"})
+    check("davr chegarasi Toshkent vaqti (Asia/Tashkent)", app.LEADERBOARD_TZ == "Asia/Tashkent")
+    check("jadvalda eng ko'p 20 o'yinchi, limitlar musbat",
+          app.LEADERBOARD_TOP == 20 and app.LEADERBOARD_LIMIT > 0)
+    rows = [
+        {"account_id": "AC-2", "name": "Alpha", "bounty": 500, "peak_bounty": 500, "gain": 50, "games": 2,
+         "wins": 1, "losses": 1, "draws": 0, "token": "secret2"},
+        {"account_id": "AC-4", "name": "Aardvark", "bounty": 480, "peak_bounty": 480, "gain": 50, "games": 3,
+         "wins": 9, "losses": 0, "draws": 0, "token": "secret4"},
+        {"account_id": "AC-1", "name": "Beta", "bounty": 500, "peak_bounty": 600, "gain": 50, "games": 4,
+         "wins": 2, "losses": 1, "draws": 0, "token": "secret1"},
+        {"account_id": "AC-3", "name": "Gamma", "bounty": 900, "peak_bounty": 900, "gain": 25, "games": 1,
+         "wins": 5, "losses": 0, "draws": 0, "token": "secret3"},
+    ]
+    ordered = sorted(rows, key=app._leaderboard_rank_key)
+    check("tartib: gain desc, keyin joriy bounty, keyin davr g'alabalari, keyin ism",
+          [r["account_id"] for r in ordered] == ["AC-1", "AC-2", "AC-4", "AC-3"],
+          str([r["account_id"] for r in ordered]))
+    e = app._leaderboard_entry(rows[0], 1, "AC-2")
+    check("yozuv maydonlari: rank, account_id, name, bounty, peak_bounty, title, gain, games, wins, losses, draws, is_me",
+          set(e.keys()) == {"rank", "account_id", "name", "bounty", "peak_bounty", "title", "gain", "games",
+                            "wins", "losses", "draws", "is_me"})
+    check("yozuvda token yo'q (token maydoni chiqarib tashlanadi)",
+          "token" not in e and "secret2" not in json.dumps(e))
+    check("is_me faqat so'rovchi akkaunt uchun",
+          e["is_me"] is True and app._leaderboard_entry(rows[0], 1, "AC-1")["is_me"] is False
+          and app._leaderboard_entry(rows[0], 1, "")["is_me"] is False)
+    check("unvon peak_bounty bo'yicha (600 -> '', 5100 -> pk)",
+          e["title"] == "" and app._leaderboard_entry({**rows[0], "peak_bounty": 5100}, 1, "")["title"] == "pk")
+    check("gain manfiy bo'lishi mumkin (mag'lubiyatlar) va eng pastda turadi",
+          app._leaderboard_rank_key({"account_id": "X", "name": "X", "bounty": 5000, "gain": -15, "wins": 0})
+          > app._leaderboard_rank_key({"account_id": "Y", "name": "Y", "bounty": 100, "gain": 0, "wins": 0}))
+
+
 def main() -> None:
     print("=== SERVER: BOUNTY QOIDALARI + QUICK QUEUE UNIT TESTI ===")
     test_bounty_rules()
@@ -125,6 +163,7 @@ def main() -> None:
     test_agree_pairs()
     test_clean_token()
     test_quick_queue()
+    test_leaderboard_rules()
     print(f"=== NATIJA: {passed} o'tdi, {failed} xato ===")
     sys.exit(1 if failed else 0)
 
