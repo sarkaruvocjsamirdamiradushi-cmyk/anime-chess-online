@@ -94,7 +94,7 @@ PostgreSQL'ga tashqi IP kirishini cheklash (Internal only), xona kodini faqat do
 
 | C -> S | Javob |
 |---|---|
-| `{"type":"create","name","token","mode":"full","color":"white"}` | `room` (code, seat 0, token, mode, color), raqibga `peer online` |
+| `{"type":"create","name","token","mode":"full","color":"white","time_control":""}` | `room` (code, seat 0, token, mode, color, time_control, quick=false), raqibga `peer online` |
 | `{"type":"join","code","name","token"}` | `room` (seat 1, mode, color, opponent, moves), raqibga `peer online` |
 | `{"type":"resume","code","token"}` | `room` (mode, color, moves bilan), raqibga `peer online` |
 
@@ -104,6 +104,15 @@ oddiy shaxmat); ikkalasi ham `room` xabarida qaytadi, mehmon ham xuddi shu rejim
 tanlaydi); `room` xabaridagi `color` esa SHU o'yinchining rangi (`"white"` | `"black"`). Eski mijoz
 `color` yubormasa — host oq, mehmon qora. `host_color` ustuni `rooms` jadvalida saqlanadi
 (mavjud bazalarga `ALTER TABLE ... IF NOT EXISTS` bilan qo'shiladi).
+
+Vaqt rejimi: `time_control` — `""` (cheksiz) | `"rapid_10"` | `"rapid_10_5"` | `"blitz_3"` |
+`"blitz_3_2"` | `"bullet_1"` | `"bullet_1_2"` (noma'lum qiymat `""` ga aylanadi). U `room`
+xabarida qaytadi; onlayn o'yinda soatlar shu rejimdan hisoblanadi, yurish relayi
+`clk` (yurgan tomonning qolgan vaqti, ms) maydonini olib yuradi.
+`quick` — `true` faqat Quick Match orqali topilgan xonada. **Bounty/statistika faqat `quick=true`
+o'yinlarda o'zgaradi:** xona kodi orqali o'yinda `result_confirmed` `rated:false`, `delta:0`,
+`before == after` bilan qaytadi (Bounty o'zgarmaydi). Quick Match navbati `mode` va `time_control`
+ikkalasi bir xil bo'lgan raqibni tanlaydi.
 | `{"type":"relay","data":{...}}` | raqibga `{"type":"relay","data":{...}}`; `data.type=="move"` -> `moves` jadvaliga, `data.type=="state"` -> `rooms.state/status/result` |
 | `{"type":"history"}` | `{"type":"history","moves":[...]}` |
 | `{"type":"ping"}` | `{"type":"pong"}` |
