@@ -39,6 +39,14 @@ Protokol (JSON matn, /ws):
         <- {"type":"quick_waiting","mode","bounty","band"}       (raqib kutilmoqda)
         <- {"type":"room",...,"quick":true,"opponent_bounty":...} (mos raqib topildi — ikkalasiga)
   C->S  {"type":"quick_cancel"}               <- {"type":"quick_left"}
+  C->S  {"type":"leaderboard","period":"daily|weekly|monthly|yearly","account_token"?}
+        <- {"type":"leaderboard","period","since","total","entries":[
+              {"rank","account_id","name","bounty","peak_bounty","title","gain","games",
+               "wins","losses","draws","is_me"}],
+            "me": {...}|null}
+            (FAQAT rasmiy onlayn akkauntlar; davr boshidan beri tasdiqlangan o'yinlardagi
+             Bounty o'sishi bo'yicha; farming uchun belgilanganlar (flagged) chiqmaydi;
+             token hech qachon qaytmaydi. Xato: {"type":"error","code":"bad_period"})
   Akkaunt `create`/`join`/`quick` ichida `account_token` bilan ham bog'lanadi (javobdagi
   "account" maydonida token qaytadi). Bounty faqat serverda hisoblanadi; mijoz hech qachon
   Bounty yubormaydi — faqat natija da'vosini bildiradi.
@@ -114,6 +122,11 @@ QUICK_BAND_BASE = 100              # tezkor o'yinda Bounty farqi: boshlang'ich k
 QUICK_BAND_STEP = 50               # har QUICK_BAND_EVERY soniyada kenglik shuncha oshadi
 QUICK_BAND_EVERY = 5.0
 QUICK_BAND_MAX = 100000
+# --- Leaderboard (kunlik/haftalik/oylik/yillik) — faqat rasmiy onlayn akkauntlar ---
+LEADERBOARD_PERIODS = {"daily": "day", "weekly": "week", "monthly": "month", "yearly": "year"}
+LEADERBOARD_TZ = "Asia/Tashkent"    # davr chegaralari Toshkent vaqti bo'yicha (UTC+5)
+LEADERBOARD_TOP = 20                # jadvalda ko'rsatiladigan eng ko'p o'yinchi
+LEADERBOARD_LIMIT = 40              # 30 s oynada leaderboard so'rovlari
 _HEX_RE = re.compile(r"^[0-9a-fA-F]{8,64}$")
 
 SCHEMA = [
@@ -513,6 +526,78 @@ def _db_account_by_id(account_id: str) -> dict | None:
     with _connect() as conn:
         row = conn.execute("SELECT * FROM accounts WHERE account_id = %s", (account_id,)).fetchone()
     return dict(row) if row else None
+
+
+def _leaderboard_rank_key(row: dict) -> tuple:
+    """Reyting tartibi: davrdagi o'sish (gain) kamayish tartibida, so'ng joriy Bounty,
+    davrdagi g'alabalar, ism va account_id (barqaror tartib uchun)."""
+    return (-int(row["gain"]), -int(row["bounty"]), -int(row["wins"]),
+            str(row["name"]).casefold(), str(row["account_id"]))
+
+
+def _leaderboard_entry(row: dict, rank: int, me_id: str) -> dict:
+    """Leaderboard yozuvi. Token HECH QACHON qaytmaydi."""
+    bounty = int(row["bounty"])
+    peak = max(bounty, int(row.get("peak_bounty") or 0))
+    return {
+        "rank": rank, "account_id": row["account_id"], "name": row["name"],
+        "bounty": bounty, "peak_bounty": peak, "title": title_code(peak),
+        "gain": int(row["gain"]), "games": int(row["games"]),
+        "wins": int(row["wins"]), "losses": int(row["losses"]), "draws": int(row["draws"]),
+        "is_me": bool(me_id) and row["account_id"] == me_id,
+    }
+
+
+def _db_leaderboard(period: str, token: str = "") -> dict:
+    """Davr bo'yicha reyting: FAQAT rasmiy onlayn akkauntlar, davr boshidan beri tasdiqlangan
+    o'yinlardagi Bounty o'sishi (bounty_tx.delta yig'indisi) bo'yicha. Farming uchun belgilangan
+    (flagged) akkauntlar chiqmaydi. `me` — so'rovchi akkaunt (token bo'yicha): jadvalda bo'lsa
+    o'z o'rni bilan, davrda o'ynamagan bo'lsa rank=0 bilan, token yo'q/noto'g'ri bo'lsa None."""
+    unit = LEADERBOARD_PERIODS[period]
+    tk = _clean_token(token)
+    me_id = ""
+    with _connect() as conn:
+        since = conn.execute(
+            "SELECT date_trunc(%s, now() AT TIME ZONE %s) AT TIME ZONE %s AS since",
+            (unit, LEADERBOARD_TZ, LEADERBOARD_TZ),
+        ).fetchone()["since"]
+        if tk:
+            acc = conn.execute(
+                "SELECT account_id, flagged FROM accounts WHERE token = %s", (tk,)
+            ).fetchone()
+            if acc is not None and not acc["flagged"]:
+                me_id = acc["account_id"]
+        rows = conn.execute(
+            "SELECT a.account_id, a.name, a.bounty, a.peak_bounty, "
+            "       COALESCE(SUM(t.delta), 0)::int AS gain, count(*)::int AS games, "
+            "       count(*) FILTER (WHERE t.result IN ('win', 'timeout_win'))::int AS wins, "
+            "       count(*) FILTER (WHERE t.result = 'loss')::int AS losses, "
+            "       count(*) FILTER (WHERE t.result = 'draw')::int AS draws "
+            "FROM bounty_tx t JOIN accounts a ON a.account_id = t.account_id "
+            "WHERE t.created_at >= %s AND a.flagged = false "
+            "GROUP BY a.account_id, a.name, a.bounty, a.peak_bounty",
+            (since,),
+        ).fetchall()
+    rows = sorted((dict(r) for r in rows), key=_leaderboard_rank_key)
+    entries: list[dict] = []
+    me: dict | None = None
+    for idx, r in enumerate(rows, start=1):
+        if idx <= LEADERBOARD_TOP:
+            entries.append(_leaderboard_entry(r, idx, me_id))
+        if me_id and r["account_id"] == me_id:
+            me = _leaderboard_entry(r, idx, me_id)
+    if me is None and me_id:
+        # Akkaunt bor, lekin bu davrda tasdiqlangan o'yini yo'q — rank=0 (jadvalda emas).
+        with _connect() as conn:
+            acc = conn.execute("SELECT * FROM accounts WHERE account_id = %s", (me_id,)).fetchone()
+        if acc is not None:
+            me = _leaderboard_entry(
+                {**dict(acc), "gain": 0, "games": 0, "wins": 0, "losses": 0, "draws": 0}, 0, me_id
+            )
+    return {
+        "type": "leaderboard", "period": period, "since": since.isoformat(),
+        "total": len(rows), "entries": entries, "me": me,
+    }
 
 
 def _account_msg(row: dict) -> dict:
@@ -1293,6 +1378,20 @@ async def _ws_session(ws: WebSocket, ip: str) -> None:
                 elif mtype == "quick_cancel":
                     quick_queue.remove_ws(ws)
                     await _send(ws, {"type": "quick_left"})
+                elif mtype == "leaderboard":
+                    # {"type":"leaderboard","period":"daily|weekly|monthly|yearly","account_token"?}
+                    if not guard.allow(ip, "leaderboard", LEADERBOARD_LIMIT):
+                        await _send(ws, {"type": "error", "code": "rate_limited"})
+                        continue
+                    period = str(msg.get("period") or "weekly").strip().lower()
+                    if period not in LEADERBOARD_PERIODS:
+                        await _send(ws, {"type": "error", "code": "bad_period"})
+                        continue
+                    tok = str(msg.get("account_token") or "")
+                    if not tok and sess.account_row is not None:
+                        tok = str(sess.account_row.get("token") or "")
+                    board = await asyncio.to_thread(_db_leaderboard, period, tok)
+                    await _send(ws, board)
                 elif mtype == "history":
                     if not sess.code:
                         await _send(ws, {"type": "error", "code": "not_in_room"})
