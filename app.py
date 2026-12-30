@@ -8,21 +8,39 @@ Muhit o'zgaruvchilari:
     PORT          — hosting uchun (Render/Railway kabi xizmatlar beradi)
 
 Protokol (JSON matn, /ws):
-  C->S  {"type":"create","name","token","mode":"full","color":"white|black|random"}
-        <- {"type":"room","code","seat":0,"token","name","mode","status","color":"white|black"}
+  C->S  {"type":"create","name","token","mode":"full","color":"white|black|random","account_token"?}
+        <- {"type":"room","code","seat":0,"token","name","mode","status","color":"white|black","account"?}
             (mode: "full" = Anime Chess, "classic" = Classic Chess; color — SHU o'yinchining rangi;
              eski mijoz color yubormasa — host oq, mehmon qora)
-  C->S  {"type":"join","code","name","token"}
-        <- {"type":"room","code","seat":1,"token","name","mode","status","color","opponent","moves":[...]}
+  C->S  {"type":"join","code","name","token","account_token"?}
+        <- {"type":"room","code","seat":1,"token","name","mode","status","color","opponent","moves":[...],"account"?}
             raqibga {"type":"peer","online":true,"seat":1,"name"}
   C->S  {"type":"resume","code","token"}      (qayta ulanish)
-        <- {"type":"room",...,"moves":[...]}
+        <- {"type":"room",...,"moves":[...],"account"?,"claims":{...},"settled":bool,"result"?}
   C->S  {"type":"relay","data":{...}}         -> raqibga {"type":"relay","data":{...}}
             data.type == "move"  -> moves jadvaliga yoziladi
             data.type == "state" -> rooms.state yangilanadi
   C->S  {"type":"history"}                    <- {"type":"history","moves":[...]}
   C->S  {"type":"ping"}                       <- {"type":"pong"}
   C->S  {"type":"leave"}
+
+  --- Rasmiy akkaunt + Bounty + tezkor o'yin (qo'shimcha, eski mijozlarga ta'sir qilmaydi) ---
+  C->S  {"type":"account","token"?,"name"?}
+        <- {"type":"account","account_id","token","name","bounty","wins","losses","draws","title"}
+  C->S  {"type":"result","match_id":<xona kodi>,"outcome":"win|loss|draw|timeout_win","pgn"?}
+        <- {"type":"result_waiting","match_id"}                  (faqat birinchi da'vo)
+        <- {"type":"result_confirmed","match_id","account_id","outcome","delta","before","bounty",
+            "wins","losses","draws","opponent","opponent_bounty","mode","title"}
+            (ikkala tomon da'volari mos kelgach; Bounty bir tranzaksiyada, match_id takrorlanmaydi)
+        <- {"type":"result_disputed","match_id"}                 (da'volar mos emas — Bounty o'zgarmaydi)
+        <- {"type":"error","code":"no_account|bad_match|bad_result|already_claimed|not_in_room"}
+  C->S  {"type":"quick","mode":"full|classic","name"?,"account_token"?}   (tezkor o'yin navbati)
+        <- {"type":"quick_waiting","mode","bounty","band"}       (raqib kutilmoqda)
+        <- {"type":"room",...,"quick":true,"opponent_bounty":...} (mos raqib topildi — ikkalasiga)
+  C->S  {"type":"quick_cancel"}               <- {"type":"quick_left"}
+  Akkaunt `create`/`join`/`quick` ichida `account_token` bilan ham bog'lanadi (javobdagi
+  "account" maydonida token qaytadi). Bounty faqat serverda hisoblanadi; mijoz hech qachon
+  Bounty yubormaydi — faqat natija da'vosini bildiradi.
 
 Himoya (security):
   - har bir ulanish uchun token-bucket: portlash (flood) -> {"type":"error","code":"rate_limited"}
@@ -39,6 +57,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import secrets
 import time
 from collections import deque
@@ -73,6 +92,29 @@ CLEANUP_INTERVAL = 30 * 60.0       # davriy tozalash oralig'i (soniya)
 MAX_PLY = 9999
 MAX_FEN = 500
 
+# --- Rasmiy Bounty iqtisodiyoti (mijozdagi ACHBounty bilan bir xil qoidalar) ---
+START_BOUNTY = 100                 # yangi rasmiy akkaunt
+HIGH_RANGE_MIN = 900               # 900+ diapazoni (diapazon o'yin BOSHIDA aniqlanadi)
+BOUNTY_FLOOR = 0                   # Bounty manfiy bo'lmaydi
+DELTAS_LOW = {"win": 50, "loss": -40, "draw": 5, "timeout_win": 40}
+DELTAS_HIGH = {"win": 25, "loss": -15, "draw": -1, "timeout_win": 20}
+OUTCOMES = ("win", "loss", "draw", "timeout_win")
+# Oq va Qora da'volari mos kelishi kerak bo'lgan juftliklar:
+AGREE = {("win", "loss"), ("loss", "win"), ("draw", "draw"),
+         ("timeout_win", "loss"), ("loss", "timeout_win")}
+TITLES = ((5000, "pk"), (4200, "kf"), (3800, "dp"), (3000, "ss"))   # (min bounty, kod)
+MAX_PGN_CHARS = 4000
+FARM_PAIR_LIMIT = 5                # bir soatda bir juftlikning tasdiqlangan o'yinlari (farming monitoringi)
+FARM_WINDOW_SEC = 3600
+QUICK_LIMIT = 12                   # 30 s oynada quick so'rovlari
+ACCOUNT_LIMIT = 30                 # 30 s oynada account so'rovlari
+RESULT_LIMIT = 20                  # 30 s oynada result da'volari
+QUICK_BAND_BASE = 100              # tezkor o'yinda Bounty farqi: boshlang'ich kenglik
+QUICK_BAND_STEP = 50               # har QUICK_BAND_EVERY soniyada kenglik shuncha oshadi
+QUICK_BAND_EVERY = 5.0
+QUICK_BAND_MAX = 100000
+_HEX_RE = re.compile(r"^[0-9a-fA-F]{8,64}$")
+
 SCHEMA = [
     """
     CREATE TABLE IF NOT EXISTS rooms (
@@ -104,6 +146,72 @@ SCHEMA = [
     "CREATE INDEX IF NOT EXISTS moves_code_idx ON moves(code, ply)",
     # eski bazalar uchun: host rangini qo'shamiz (mavjud xonalar — host oq)
     "ALTER TABLE rooms ADD COLUMN IF NOT EXISTS host_color TEXT NOT NULL DEFAULT 'white'",
+    # --- Rasmiy akkaunt / Bounty / natija (qo'shimcha ustunlar; eski xonalar uchun NULL) ---
+    "ALTER TABLE rooms ADD COLUMN IF NOT EXISTS host_account TEXT",
+    "ALTER TABLE rooms ADD COLUMN IF NOT EXISTS guest_account TEXT",
+    """
+    CREATE TABLE IF NOT EXISTS accounts (
+        account_id TEXT PRIMARY KEY,
+        token TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL DEFAULT 'PLAYER',
+        bounty INT NOT NULL DEFAULT 100,
+        wins INT NOT NULL DEFAULT 0,
+        losses INT NOT NULL DEFAULT 0,
+        draws INT NOT NULL DEFAULT 0,
+        flagged BOOLEAN NOT NULL DEFAULT false,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        last_seen TIMESTAMPTZ NOT NULL DEFAULT now()
+    )
+    """,
+    # Bounty o'zgarishlari tarixi (tranzaksiya jurnali). (account_id, match_id) UNIKAL —
+    # bitta o'yin uchun ikki marta mukofot berilmaydi.
+    """
+    CREATE TABLE IF NOT EXISTS bounty_tx (
+        id BIGSERIAL PRIMARY KEY,
+        account_id TEXT NOT NULL REFERENCES accounts(account_id),
+        match_id TEXT NOT NULL,
+        result TEXT NOT NULL,
+        delta INT NOT NULL,
+        before INT NOT NULL,
+        after INT NOT NULL,
+        mode TEXT NOT NULL DEFAULT 'full',
+        opponent_id TEXT NOT NULL DEFAULT '',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        UNIQUE (account_id, match_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS bounty_tx_account_idx ON bounty_tx(account_id, created_at DESC)",
+    # Rasmiy o'yin natijasi: ikkala tomonning da'vosi + server tasdig'i.
+    """
+    CREATE TABLE IF NOT EXISTS matches (
+        code TEXT PRIMARY KEY,
+        mode TEXT NOT NULL DEFAULT 'full',
+        white_account TEXT,
+        black_account TEXT,
+        white_name TEXT NOT NULL DEFAULT '',
+        black_name TEXT NOT NULL DEFAULT '',
+        white_claim TEXT,
+        black_claim TEXT,
+        white_pgn TEXT,
+        black_pgn TEXT,
+        status TEXT NOT NULL DEFAULT 'pending',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        settled_at TIMESTAMPTZ
+    )
+    """,
+    # Takroriy o'yin (farming) monitoringi: bir juftlik qisqa vaqtda ko'p o'ynasa belgilanadi.
+    """
+    CREATE TABLE IF NOT EXISTS farm_flags (
+        id BIGSERIAL PRIMARY KEY,
+        match_id TEXT NOT NULL,
+        account_id TEXT NOT NULL,
+        other_id TEXT NOT NULL,
+        pair_matches INT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        UNIQUE (match_id, account_id)
+    )
+    """,
 ]
 
 
@@ -152,15 +260,21 @@ def _seat_color(host_color: str, seat: int) -> str:
     return "white" if (host_is_white == (seat == 0)) else "black"
 
 
-def _db_create_room(name: str, token: str, mode: str, host_color: str = "white") -> str:
+def _db_create_room(name: str, token: str, mode: str, host_color: str = "white",
+                    host_account: str | None = None, guest_name: str | None = None,
+                    guest_token: str | None = None, guest_account: str | None = None) -> str:
+    """Yangi xona yaratadi. Mehmon ma'lumotlari berilsa — darhol 'playing' (tezkor o'yin)."""
+    status = "playing" if guest_token else "waiting"
     with _connect() as conn:
         for _ in range(25):
             code = "".join(secrets.choice(CODE_ALPHABET) for _ in range(CODE_LEN))
             try:
                 conn.execute(
-                    "INSERT INTO rooms(code, status, mode, host_name, host_token, host_color) "
-                    "VALUES (%s, 'waiting', %s, %s, %s, %s)",
-                    (code, mode, name, token, host_color),
+                    "INSERT INTO rooms(code, status, mode, host_name, host_token, host_color, "
+                    "host_account, guest_name, guest_token, guest_account) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                    (code, status, mode, name, token, host_color, host_account or None,
+                     guest_name, guest_token, guest_account or None),
                 )
                 conn.commit()
                 return code
@@ -169,22 +283,37 @@ def _db_create_room(name: str, token: str, mode: str, host_color: str = "white")
     raise RuntimeError("bo'sh xona kodi topilmadi")
 
 
-def _db_join_room(code: str, name: str, token: str) -> tuple[dict | None, str]:
+def _db_join_room(code: str, name: str, token: str, account_id: str = "") -> tuple[dict | None, str]:
     """(xona, holat): holat = host | guest | room_not_found | room_full | room_closed."""
+    acc = account_id or None
     with _connect() as conn:
         row = conn.execute("SELECT * FROM rooms WHERE code = %s FOR UPDATE", (code,)).fetchone()
         if row is None:
             return None, "room_not_found"
         if row["host_token"] == token:
-            return row, "host"
-        if row["guest_token"] == token:
-            if row["guest_name"] != name:
+            if acc and not row.get("host_account"):
                 conn.execute(
-                    "UPDATE rooms SET guest_name = %s, updated_at = now() WHERE code = %s",
-                    (name, code),
+                    "UPDATE rooms SET host_account = %s, updated_at = now() WHERE code = %s",
+                    (acc, code),
                 )
                 conn.commit()
+                row["host_account"] = acc
+            return row, "host"
+        if row["guest_token"] == token:
+            changed = False
+            if row["guest_name"] != name:
                 row["guest_name"] = name
+                changed = True
+            if acc and not row.get("guest_account"):
+                row["guest_account"] = acc
+                changed = True
+            if changed:
+                conn.execute(
+                    "UPDATE rooms SET guest_name = %s, guest_account = COALESCE(guest_account, %s), "
+                    "updated_at = now() WHERE code = %s",
+                    (name, acc, code),
+                )
+                conn.commit()
             return row, "guest"
         if row["guest_token"]:
             return row, "room_full"
@@ -192,13 +321,14 @@ def _db_join_room(code: str, name: str, token: str) -> tuple[dict | None, str]:
             return row, "room_closed"
         new_status = "playing" if row["status"] == "waiting" else row["status"]
         conn.execute(
-            "UPDATE rooms SET guest_name = %s, guest_token = %s, status = %s, updated_at = now() "
-            "WHERE code = %s",
-            (name, token, new_status, code),
+            "UPDATE rooms SET guest_name = %s, guest_token = %s, guest_account = %s, status = %s, "
+            "updated_at = now() WHERE code = %s",
+            (name, token, acc, new_status, code),
         )
         conn.commit()
         row["guest_name"] = name
         row["guest_token"] = token
+        row["guest_account"] = acc
         row["status"] = new_status
         return row, "guest"
 
@@ -242,6 +372,275 @@ def _db_moves(code: str) -> list[dict]:
             "SELECT ply, seat, payload FROM moves WHERE code = %s ORDER BY ply", (code,)
         ).fetchall()
         return [{"ply": r["ply"], "seat": r["seat"], "payload": r["payload"]} for r in rows]
+
+
+# ---------------------------------------------------------------- akkaunt / Bounty / natija (DB)
+
+def _clean_token(v) -> str:
+    """Akkaunt tokeni: 8–64 belgi, faqat hex. Noto'g'ri bo'lsa — bo'sh (yangi token beriladi)."""
+    s = str(v or "").strip()
+    return s.lower() if _HEX_RE.match(s) else ""
+
+
+def _new_account_id() -> str:
+    return "AC-" + "".join(secrets.choice(CODE_ALPHABET) for _ in range(8))
+
+
+def title_code(bounty: int) -> str:
+    """Unvon kodi (mijozdagi ACHBounty.TITLES bilan bir xil): 3000 dan past — ""."""
+    for minimum, code in TITLES:
+        if bounty >= minimum:
+            return code
+    return ""
+
+
+def bounty_delta(bounty: int, outcome: str) -> int:
+    """Diapazon o'yin BOSHIDAGI Bountydan aniqlanadi; Bounty 0 dan pastga tushmaydi."""
+    table = DELTAS_HIGH if bounty >= HIGH_RANGE_MIN else DELTAS_LOW
+    d = int(table.get(outcome, 0))
+    if bounty + d < BOUNTY_FLOOR:
+        d = BOUNTY_FLOOR - bounty
+    return d
+
+
+def _account_public(row: dict) -> dict:
+    return {
+        "account_id": row["account_id"], "token": row["token"], "name": row["name"],
+        "bounty": int(row["bounty"]), "wins": int(row["wins"]),
+        "losses": int(row["losses"]), "draws": int(row["draws"]),
+        "title": title_code(int(row["bounty"])),
+    }
+
+
+def _db_account_get_or_create(token: str = "", name: str = "") -> dict:
+    """Token bo'yicha akkauntni qaytaradi; bo'lmasa yangi ochadi (100 Bounty)."""
+    tk = _clean_token(token)
+    nm = _clean_name(name) if str(name or "").strip() else ""
+    with _connect() as conn:
+        row = None
+        if tk:
+            row = conn.execute("SELECT * FROM accounts WHERE token = %s", (tk,)).fetchone()
+        if row is None:
+            new_tk = secrets.token_hex(16)
+            for _ in range(25):
+                try:
+                    row = conn.execute(
+                        "INSERT INTO accounts(account_id, token, name, bounty, last_seen) "
+                        "VALUES (%s, %s, %s, %s, now()) RETURNING *",
+                        (_new_account_id(), new_tk, nm or "PLAYER", START_BOUNTY),
+                    ).fetchone()
+                    conn.commit()
+                    break
+                except psycopg.errors.UniqueViolation:
+                    conn.rollback()
+            if row is None:
+                raise RuntimeError("akkaunt ID topilmadi")
+            return dict(row)
+        if nm and nm != row["name"]:
+            conn.execute(
+                "UPDATE accounts SET name = %s, updated_at = now(), last_seen = now() WHERE token = %s",
+                (nm, tk),
+            )
+            row = dict(row)
+            row["name"] = nm
+        else:
+            conn.execute("UPDATE accounts SET last_seen = now() WHERE token = %s", (tk,))
+        conn.commit()
+        return dict(row)
+
+
+def _db_claims(code: str) -> dict:
+    with _connect() as conn:
+        m = conn.execute(
+            "SELECT white_claim, black_claim, status FROM matches WHERE code = %s", (code,)
+        ).fetchone()
+    if m is None:
+        return {"white": "", "black": "", "status": ""}
+    return {"white": m["white_claim"] or "", "black": m["black_claim"] or "", "status": m["status"]}
+
+
+def _claims_for_seat(claims: dict, seat: int, host_color: str) -> dict:
+    """Shu o'rindiq uchun da'volar: o'ziniki (mine) va raqibniki."""
+    host_white = host_color != "black"
+    seat_white = (seat == 0) == host_white
+    return {
+        "mine": claims["white"] if seat_white else claims["black"],
+        "opponent": claims["black"] if seat_white else claims["white"],
+        "status": claims["status"],
+    }
+
+
+def _db_result_payload(conn, code: str, seat: int, room: dict, m: dict) -> dict | None:
+    """Tasdiqlangan o'yin uchun shu o'rindiq egasiga `result_confirmed` payloadi."""
+    acc = room.get("host_account") if seat == 0 else room.get("guest_account")
+    if not acc:
+        return None
+    host_white = room["host_color"] != "black"
+    seat_white = (seat == 0) == host_white
+    arow = conn.execute("SELECT * FROM accounts WHERE account_id = %s", (acc,)).fetchone()
+    tx = conn.execute(
+        "SELECT * FROM bounty_tx WHERE account_id = %s AND match_id = %s", (acc, code)
+    ).fetchone()
+    if arow is None or tx is None:
+        return None
+    opp_acc = m["black_account"] if seat_white else m["white_account"]
+    opp_row = None
+    if opp_acc:
+        opp_row = conn.execute("SELECT bounty FROM accounts WHERE account_id = %s", (opp_acc,)).fetchone()
+    return {
+        "type": "result_confirmed", "match_id": code, "account_id": acc,
+        "outcome": tx["result"], "delta": int(tx["delta"]), "before": int(tx["before"]),
+        "after": int(tx["after"]), "bounty": int(arow["bounty"]),
+        "wins": int(arow["wins"]), "losses": int(arow["losses"]), "draws": int(arow["draws"]),
+        "opponent": (room.get("guest_name") or "") if seat == 0 else (room.get("host_name") or ""),
+        "opponent_bounty": int(opp_row["bounty"]) if opp_row else 0,
+        "mode": m["mode"], "title": title_code(int(arow["bounty"])),
+    }
+
+
+def _db_account_by_id(account_id: str) -> dict | None:
+    if not account_id:
+        return None
+    with _connect() as conn:
+        row = conn.execute("SELECT * FROM accounts WHERE account_id = %s", (account_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def _account_msg(row: dict) -> dict:
+    return {"type": "account", **_account_public(row)}
+
+
+def _db_settled_result(code: str, seat: int) -> dict | None:
+    """Resume/join paytida: o'yin allaqachon tasdiqlangan bo'lsa — o'yinchi natijasi."""
+    with _connect() as conn:
+        room = conn.execute("SELECT * FROM rooms WHERE code = %s", (code,)).fetchone()
+        if room is None:
+            return None
+        m = conn.execute("SELECT * FROM matches WHERE code = %s", (code,)).fetchone()
+        if m is None or m["status"] != "confirmed":
+            return None
+        return _db_result_payload(conn, code, seat, room, m)
+
+
+def _db_result_claim(code: str, seat: int, outcome: str, pgn: str) -> dict:
+    """Natija da'vosini yozadi. Ikkala tomon da'volari mos kelsa — bitta tranzaksiyada
+    ikkala akkauntning Bounty'si, statistikasi va tarixi yoziladi (takroriy mukofot yo'q).
+
+    Qaytaradi: {"status": "waiting"|"confirmed"|"disputed"|"duplicate"|"no_account"|
+                          "already_claimed"|"already_other"|"bad_match",
+                "events": [{"seat": int, "payload": {...}}, ...]}
+    """
+    with _connect() as conn:
+        room = conn.execute("SELECT * FROM rooms WHERE code = %s", (code,)).fetchone()
+        if room is None:
+            return {"status": "bad_match", "events": []}
+        acc = room["host_account"] if seat == 0 else room["guest_account"]
+        if not acc:
+            return {"status": "no_account", "events": []}
+        # Akkaunt o'yinchining O'ZI ekanligini tekshiramiz (session.account_id == o'rindiq akkaunti)
+        host_white = room["host_color"] != "black"
+        seat_white = (seat == 0) == host_white
+        m = conn.execute("SELECT * FROM matches WHERE code = %s FOR UPDATE", (code,)).fetchone()
+        if m is None:
+            conn.execute(
+                "INSERT INTO matches(code, mode, white_account, black_account, white_name, black_name) "
+                "VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (code) DO NOTHING",
+                (code, room["mode"],
+                 room["host_account"] if host_white else room["guest_account"],
+                 room["guest_account"] if host_white else room["host_account"],
+                 room["host_name"] if host_white else (room["guest_name"] or ""),
+                 (room["guest_name"] or "") if host_white else room["host_name"]),
+            )
+            m = conn.execute("SELECT * FROM matches WHERE code = %s FOR UPDATE", (code,)).fetchone()
+        if m["status"] == "confirmed":
+            events = []
+            for s in (0, 1):
+                p = _db_result_payload(conn, code, s, room, m)
+                if p is not None:
+                    events.append({"seat": s, "payload": p})
+            conn.commit()
+            return {"status": "duplicate", "events": events}
+        if m["status"] == "disputed":
+            conn.commit()
+            return {"status": "disputed", "events": []}
+        claim_col = "white_claim" if seat_white else "black_claim"
+        pgn_col = "white_pgn" if seat_white else "black_pgn"
+        old = m[claim_col]
+        if old is None:
+            conn.execute(
+                f"UPDATE matches SET {claim_col} = %s, {pgn_col} = %s WHERE code = %s",
+                (outcome, pgn[:MAX_PGN_CHARS], code),
+            )
+            m = conn.execute("SELECT * FROM matches WHERE code = %s FOR UPDATE", (code,)).fetchone()
+        elif old != outcome:
+            conn.rollback()
+            return {"status": "already_claimed", "events": []}
+        w, b = m["white_claim"], m["black_claim"]
+        if not w or not b:
+            conn.commit()
+            return {"status": "waiting", "events": []}
+        if (w, b) not in AGREE:
+            conn.execute(
+                "UPDATE matches SET status = 'disputed', settled_at = now() WHERE code = %s", (code,)
+            )
+            conn.commit()
+            return {"status": "disputed", "events": []}
+        # --- Ikkala da'vo mos: Bounty hisoblanadi (har bir akkaunt uchun alohida, takror himoyasi bilan)
+        for side_white, side_out in ((True, w), (False, b)):
+            side_acc = m["white_account"] if side_white else m["black_account"]
+            if not side_acc:
+                continue
+            arow = conn.execute(
+                "SELECT * FROM accounts WHERE account_id = %s FOR UPDATE", (side_acc,)
+            ).fetchone()
+            if arow is None:
+                continue
+            before = int(arow["bounty"])
+            delta = bounty_delta(before, side_out)
+            after = max(BOUNTY_FLOOR, before + delta)
+            tx = conn.execute(
+                "INSERT INTO bounty_tx(account_id, match_id, result, delta, before, after, mode, opponent_id) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s) "
+                "ON CONFLICT (account_id, match_id) DO NOTHING RETURNING id",
+                (side_acc, code, side_out, delta, before, after, m["mode"],
+                 (m["black_account"] if side_white else m["white_account"]) or ""),
+            ).fetchone()
+            if tx is not None:
+                stat = {"win": "wins", "timeout_win": "wins", "loss": "losses", "draw": "draws"}[side_out]
+                conn.execute(
+                    f"UPDATE accounts SET bounty = %s, {stat} = {stat} + 1, updated_at = now() "
+                    "WHERE account_id = %s",
+                    (after, side_acc),
+                )
+        conn.execute(
+            "UPDATE matches SET status = 'confirmed', settled_at = now() WHERE code = %s", (code,)
+        )
+        conn.execute("UPDATE rooms SET status = 'finished', updated_at = now() WHERE code = %s", (code,))
+        m = conn.execute("SELECT * FROM matches WHERE code = %s", (code,)).fetchone()
+        # --- Farming monitoringi: bir juftlik FARM_WINDOW_SEC ichida FARM_PAIR_LIMIT+ o'ynasa belgilanadi
+        wa, ba = m["white_account"] or "", m["black_account"] or ""
+        if wa and ba:
+            cnt = conn.execute(
+                "SELECT count(*) AS n FROM matches WHERE status = 'confirmed' "
+                "AND settled_at > now() - (%s * interval '1 second') "
+                "AND ((white_account = %s AND black_account = %s) OR (white_account = %s AND black_account = %s))",
+                (FARM_WINDOW_SEC, wa, ba, ba, wa),
+            ).fetchone()["n"]
+            if int(cnt) >= FARM_PAIR_LIMIT:
+                for a_id, o_id in ((wa, ba), (ba, wa)):
+                    conn.execute(
+                        "INSERT INTO farm_flags(match_id, account_id, other_id, pair_matches) "
+                        "VALUES (%s, %s, %s, %s) ON CONFLICT (match_id, account_id) DO NOTHING",
+                        (code, a_id, o_id, int(cnt)),
+                    )
+                    conn.execute("UPDATE accounts SET flagged = true WHERE account_id = %s", (a_id,))
+        events = []
+        for s in (0, 1):
+            p = _db_result_payload(conn, code, s, room, m)
+            if p is not None:
+                events.append({"seat": s, "payload": p})
+        conn.commit()
+        return {"status": "confirmed", "events": events}
 
 
 # ---------------------------------------------------------------- xotiradagi ulanishlar
@@ -484,22 +883,141 @@ async def ws_endpoint(ws: WebSocket) -> None:
         guard.leave(ip)
 
 
+class Session:
+    """Bitta WebSocket ulanishining holati (tezkor o'yin navbatidan ham yangilanadi)."""
+
+    __slots__ = ("ws", "ip", "code", "seat", "name", "token", "account_id", "account_row")
+
+    def __init__(self, ws: WebSocket, ip: str) -> None:
+        self.ws = ws
+        self.ip = ip
+        self.code = ""
+        self.seat = -1
+        self.name = ""
+        self.token = ""
+        self.account_id = ""
+        self.account_row: dict | None = None
+
+
+class QuickQueue:
+    """Tezkor o'yin navbati: eng yaqin Bounty tanlanadi, kutish vaqti o'tishi bilan diapazon
+    kengayadi. Bitta ulanish/akkaunt navbatda faqat bir marta turadi va topilgach ikkalasi ham
+    navbatdan chiqariladi — bir o'yinchi bir vaqtda ikki o'yinda bo'lmaydi."""
+
+    def __init__(self) -> None:
+        self.waiting: list[dict] = []
+        self.lock = asyncio.Lock()
+
+    def remove_ws(self, ws: WebSocket) -> None:
+        self.waiting = [e for e in self.waiting if e["sess"].ws is not ws]
+
+    def remove_account(self, account_id: str) -> None:
+        if account_id:
+            self.waiting = [e for e in self.waiting if e["account_id"] != account_id]
+
+    def band_for(self, entry: dict, now: float) -> float:
+        waited = max(0.0, now - entry["joined_at"])
+        return float(min(QUICK_BAND_MAX, QUICK_BAND_BASE + QUICK_BAND_STEP * int(waited / QUICK_BAND_EVERY)))
+
+    def best_match(self, entry: dict, now: float) -> dict | None:
+        best: dict | None = None
+        best_dist = 0
+        for other in self.waiting:
+            if other is entry or other["mode"] != entry["mode"]:
+                continue
+            if other["account_id"] == entry["account_id"] or other["sess"].ws is entry["sess"].ws:
+                continue
+            dist = abs(int(other["bounty"]) - int(entry["bounty"]))
+            band = max(self.band_for(entry, now), self.band_for(other, now))
+            if dist > band:
+                continue
+            if best is None or dist < best_dist or (dist == best_dist and other["joined_at"] < best["joined_at"]):
+                best, best_dist = other, dist
+        return best
+
+
+quick_queue = QuickQueue()
+
+
+async def _detach_session(s: Session) -> None:
+    """Sessiyani joriy xonadan va tezkor o'yin navbatidan chiqaradi (raqibga 'peer offline')."""
+    quick_queue.remove_ws(s.ws)
+    if s.code and s.seat >= 0 and hub.detach(s.code, s.seat, s.ws):
+        other_ws = hub.other(s.code, s.seat)
+        if other_ws is not None:
+            await _send(other_ws, {"type": "peer", "online": False, "seat": s.seat, "name": s.name})
+    s.code, s.seat, s.name, s.token = "", -1, "", ""
+
+
+async def _bind_account(sess: Session, msg: dict, name_hint: str = "") -> dict | None:
+    """Xabardagi ixtiyoriy `account_token` bo'yicha akkauntni bog'laydi (bo'lmasa — avvalgi)."""
+    tok = _clean_token(msg.get("account_token"))
+    if tok:
+        row = await asyncio.to_thread(
+            _db_account_get_or_create, tok, name_hint or str(msg.get("name") or "")
+        )
+        sess.account_id = row["account_id"]
+        sess.account_row = row
+        return row
+    return sess.account_row
+
+
+async def _seat_account(sess: Session, room: dict, seat: int) -> dict | None:
+    """O'rindiqning rasmiy akkauntini qaytaradi va sessiyaga bog'laydi (bo'lsa)."""
+    acc_id = room.get("host_account") if seat == 0 else room.get("guest_account")
+    if not acc_id:
+        return None
+    fresh = await asyncio.to_thread(_db_account_by_id, acc_id)
+    if fresh is not None:
+        sess.account_id = fresh["account_id"]
+        sess.account_row = fresh
+    return fresh
+
+
+async def _room_payload(sess: Session, room: dict, seat: int, moves: list,
+                        extra: dict | None = None) -> dict:
+    """Xona javobi (room): akkaunt, da'volar va (tayyor bo'lsa) tasdiqlangan natija bilan."""
+    code = room["code"]
+    host_color = room.get("host_color") or "white"
+    opponent = (room.get("guest_name") if seat == 0 else room.get("host_name")) or ""
+    out = {
+        "type": "room", "code": code, "seat": seat, "token": sess.token,
+        "name": room["host_name"] if seat == 0 else (room.get("guest_name") or sess.name),
+        "mode": room["mode"], "status": room["status"],
+        "color": _seat_color(host_color, seat),
+        "opponent": opponent,
+        "opponent_online": hub.other(code, seat) is not None and bool(opponent),
+        "moves": moves,
+    }
+    acc_row = await _seat_account(sess, room, seat)
+    if acc_row is not None:
+        out["account"] = _account_public(acc_row)
+    claims = await asyncio.to_thread(_db_claims, code)
+    out["claims"] = _claims_for_seat(claims, seat, host_color)
+    out["settled"] = claims["status"] == "confirmed"
+    if out["settled"] and acc_row is not None:
+        settled = await asyncio.to_thread(_db_settled_result, code, seat)
+        if settled is not None:
+            out["result"] = settled
+    if extra:
+        out.update(extra)
+    return out
+
+
+async def _send_result_events(code: str, events: list[dict]) -> None:
+    """Har bir o'yinchiga FAQAT o'zining natija payloadini yuboradi."""
+    for ev in events:
+        target = hub.rooms.get(code, {}).get(ev["seat"])
+        if target is not None:
+            await _send(target, ev["payload"])
+
+
 async def _ws_session(ws: WebSocket, ip: str) -> None:
-    code = ""
-    seat = -1
-    name = ""
-    token = ""
+    sess = Session(ws, ip)
     bucket = Bucket()
 
     async def detach_current() -> None:
-        """Soket boshqa xonaga o'tayotganda eskisidan chiqaradi (raqibga 'peer offline')."""
-        nonlocal code, seat, name, token
-        if code and seat >= 0 and hub.detach(code, seat, ws):
-            # faqat haqiqiy o'rindiq egasi ketganda raqibga xabar beramiz
-            other = hub.other(code, seat)
-            if other is not None:
-                await _send(other, {"type": "peer", "online": False, "seat": seat, "name": name})
-        code, seat, name, token = "", -1, "", ""
+        await _detach_session(sess)
 
     try:
         while True:
@@ -530,6 +1048,17 @@ async def _ws_session(ws: WebSocket, ip: str) -> None:
             try:
                 if mtype == "ping":
                     await _send(ws, {"type": "pong"})
+                elif mtype == "account":
+                    # {"type":"account","token"?,"name"?} -> akkauntni oladi/ochadi (100 Bounty)
+                    if not guard.allow(ip, "account", ACCOUNT_LIMIT):
+                        await _send(ws, {"type": "error", "code": "rate_limited"})
+                        continue
+                    row = await asyncio.to_thread(
+                        _db_account_get_or_create, str(msg.get("token") or ""), str(msg.get("name") or "")
+                    )
+                    sess.account_id = row["account_id"]
+                    sess.account_row = row
+                    await _send(ws, _account_msg(row))
                 elif mtype == "create":
                     if not guard.allow(ip, "create", CREATE_LIMIT):
                         await _send(ws, {"type": "error", "code": "rate_limited"})
@@ -540,14 +1069,21 @@ async def _ws_session(ws: WebSocket, ip: str) -> None:
                     if mode not in VALID_MODES:
                         mode = "full"
                     host_color = _resolve_host_color(msg.get("color"))
-                    new_code = await asyncio.to_thread(_db_create_room, nm, tk, mode, host_color)
+                    acc_row = await _bind_account(sess, msg, nm)
+                    new_code = await asyncio.to_thread(
+                        _db_create_room, nm, tk, mode, host_color,
+                        acc_row["account_id"] if acc_row else None,
+                    )
                     await detach_current()
-                    name, token, code, seat = nm, tk, new_code, 0
-                    hub.attach(code, seat, ws)
-                    await _send(ws, {
-                        "type": "room", "code": code, "seat": seat, "token": token,
-                        "name": name, "mode": mode, "status": "waiting", "color": host_color,
-                    })
+                    sess.name, sess.token, sess.code, sess.seat = nm, tk, new_code, 0
+                    hub.attach(sess.code, sess.seat, ws)
+                    reply = {
+                        "type": "room", "code": sess.code, "seat": sess.seat, "token": sess.token,
+                        "name": sess.name, "mode": mode, "status": "waiting", "color": host_color,
+                    }
+                    if acc_row is not None:
+                        reply["account"] = _account_public(acc_row)
+                    await _send(ws, reply)
                 elif mtype == "join":
                     if not guard.allow(ip, "join", JOIN_LIMIT):
                         await _send(ws, {"type": "error", "code": "rate_limited"})
@@ -558,31 +1094,27 @@ async def _ws_session(ws: WebSocket, ip: str) -> None:
                     if not c:
                         await _send(ws, {"type": "error", "code": "bad_code"})
                         continue
-                    row, st = await asyncio.to_thread(_db_join_room, c, nm, tk)
-                    if row is None or st in ("room_not_found", "room_full", "room_closed"):
+                    acc_row = await _bind_account(sess, msg, nm)
+                    room_row, st = await asyncio.to_thread(
+                        _db_join_room, c, nm, tk, acc_row["account_id"] if acc_row else ""
+                    )
+                    if room_row is None or st in ("room_not_found", "room_full", "room_closed"):
                         await _send(ws, {"type": "error", "code": st})
                         continue
                     await detach_current()
-                    code = c
-                    seat = 0 if st == "host" else 1
-                    token = tk
-                    name = row["host_name"] if seat == 0 else (row["guest_name"] or nm)
-                    hub.attach(code, seat, ws)
-                    opponent = (row["guest_name"] if seat == 0 else row["host_name"]) or ""
-                    opponent_online = hub.other(code, seat) is not None and bool(opponent)
-                    moves = await asyncio.to_thread(_db_moves, code)
-                    await _send(ws, {
-                        "type": "room", "code": code, "seat": seat, "token": token,
-                        "name": name, "mode": row["mode"], "status": row["status"],
-                        "color": _seat_color(row["host_color"], seat),
-                        "opponent": opponent, "opponent_online": opponent_online,
-                        "moves": moves,
-                    })
-                    other = hub.other(code, seat)
+                    sess.code = c
+                    sess.seat = 0 if st == "host" else 1
+                    sess.token = tk
+                    sess.name = room_row["host_name"] if sess.seat == 0 else (room_row["guest_name"] or nm)
+                    hub.attach(sess.code, sess.seat, ws)
+                    moves = await asyncio.to_thread(_db_moves, c)
+                    reply = await _room_payload(sess, room_row, sess.seat, moves)
+                    await _send(ws, reply)
+                    other = hub.other(sess.code, sess.seat)
                     if other is not None:
                         await _send(other, {
-                            "type": "peer", "online": True,
-                            "seat": seat, "name": row["host_name"] if seat == 0 else (row["guest_name"] or nm),
+                            "type": "peer", "online": True, "seat": sess.seat,
+                            "name": room_row["host_name"] if sess.seat == 0 else (room_row["guest_name"] or nm),
                         })
                 elif mtype == "resume":
                     if not guard.allow(ip, "join", JOIN_LIMIT):
@@ -593,32 +1125,25 @@ async def _ws_session(ws: WebSocket, ip: str) -> None:
                     if not c:
                         await _send(ws, {"type": "error", "code": "bad_code"})
                         continue
-                    row, st = await asyncio.to_thread(_db_resume, c, tk)
-                    if row is None:
+                    room_row, st = await asyncio.to_thread(_db_resume, c, tk)
+                    if room_row is None:
                         await _send(ws, {"type": "error", "code": st})
                         continue
                     await detach_current()
-                    code = c
-                    seat = 0 if st == "host" else 1
-                    token = tk
-                    name = row["host_name"] if seat == 0 else (row["guest_name"] or "PLAYER")
-                    hub.attach(code, seat, ws)
-                    opponent = (row["guest_name"] if seat == 0 else row["host_name"]) or ""
-                    moves = await asyncio.to_thread(_db_moves, code)
-                    await _send(ws, {
-                        "type": "room", "code": code, "seat": seat, "token": token,
-                        "name": name, "mode": row["mode"], "status": row["status"],
-                        "color": _seat_color(row["host_color"], seat),
-                        "opponent": opponent,
-                        "opponent_online": hub.other(code, seat) is not None and bool(opponent),
-                        "moves": moves,
-                    })
-                    other = hub.other(code, seat)
+                    sess.code = c
+                    sess.seat = 0 if st == "host" else 1
+                    sess.token = tk
+                    sess.name = room_row["host_name"] if sess.seat == 0 else (room_row["guest_name"] or "PLAYER")
+                    hub.attach(sess.code, sess.seat, ws)
+                    moves = await asyncio.to_thread(_db_moves, c)
+                    reply = await _room_payload(sess, room_row, sess.seat, moves)
+                    await _send(ws, reply)
+                    other = hub.other(sess.code, sess.seat)
                     if other is not None:
-                        await _send(other, {"type": "peer", "online": True, "seat": seat, "name": name})
+                        await _send(other, {"type": "peer", "online": True, "seat": sess.seat, "name": sess.name})
                 elif mtype == "relay":
                     data = msg.get("data")
-                    if not code or seat < 0 or not isinstance(data, dict):
+                    if not sess.code or sess.seat < 0 or not isinstance(data, dict):
                         await _send(ws, {"type": "error", "code": "not_in_room"})
                         continue
                     # 3) relay hajmi va mazmuni tekshiriladi (baza va raqibga faqat toza ma'lumot)
@@ -635,25 +1160,135 @@ async def _ws_session(ws: WebSocket, ip: str) -> None:
                         if not _valid_move(data):
                             await _send(ws, {"type": "error", "code": "bad_move"})
                             continue
-                        await asyncio.to_thread(_db_save_move, code, int(data["ply"]), seat, data)
+                        await asyncio.to_thread(_db_save_move, sess.code, int(data["ply"]), sess.seat, data)
                     elif dtype == "state":
                         if not _valid_state(data):
                             await _send(ws, {"type": "error", "code": "bad_state"})
                             continue
                         await asyncio.to_thread(
-                            _db_save_state, code, data["state"], "finished", str(data["result"])
+                            _db_save_state, sess.code, data["state"], "finished", str(data["result"])
                         )
                     else:
                         await _send(ws, {"type": "error", "code": "bad_relay"})
                         continue
-                    other = hub.other(code, seat)
+                    other = hub.other(sess.code, sess.seat)
                     if other is not None:
                         await _send(other, {"type": "relay", "data": data})
+                elif mtype == "result":
+                    # Rasmiy natija da'vosi: {"type":"result","match_id":<kod>,"outcome":...,"pgn"?}
+                    if not guard.allow(ip, "result", RESULT_LIMIT):
+                        await _send(ws, {"type": "error", "code": "rate_limited"})
+                        continue
+                    match_id = _clean_code(msg.get("match_id"))
+                    outcome = str(msg.get("outcome") or "")
+                    if not sess.code or sess.seat < 0 or match_id != sess.code:
+                        await _send(ws, {"type": "error", "code": "bad_match"})
+                        continue
+                    if outcome not in OUTCOMES:
+                        await _send(ws, {"type": "error", "code": "bad_result"})
+                        continue
+                    pgn_raw = msg.get("pgn")
+                    pgn_text = pgn_raw if isinstance(pgn_raw, str) else ""
+                    res = await asyncio.to_thread(_db_result_claim, sess.code, sess.seat, outcome, pgn_text)
+                    st = res["status"]
+                    if st in ("bad_match", "no_account", "already_claimed", "already_other"):
+                        await _send(ws, {"type": "error", "code": st})
+                        continue
+                    if st == "waiting":
+                        await _send(ws, {"type": "result_waiting", "match_id": sess.code})
+                        # Raqibga ishora: agar uning o'yini ham tugagan bo'lsa — o'z da'vosini yuboradi.
+                        other = hub.other(sess.code, sess.seat)
+                        if other is not None:
+                            await _send(other, {"type": "result_claim", "match_id": sess.code,
+                                                "outcome": outcome})
+                    elif st in ("confirmed", "duplicate"):
+                        # Har bir o'yinchiga faqat o'zining natijasi/hisobi yuboriladi.
+                        await _send_result_events(sess.code, res.get("events", []))
+                    elif st == "disputed":
+                        for s_i in (0, 1):
+                            target = hub.rooms.get(sess.code, {}).get(s_i)
+                            if target is not None:
+                                await _send(target, {"type": "result_disputed", "match_id": sess.code})
+                elif mtype == "quick":
+                    # Tezkor o'yin: eng yaqin Bounty, kutish bilan diapazon kengayadi.
+                    if not guard.allow(ip, "quick", QUICK_LIMIT):
+                        await _send(ws, {"type": "error", "code": "rate_limited"})
+                        continue
+                    mode = str(msg.get("mode") or "full")
+                    if mode not in VALID_MODES:
+                        mode = "full"
+                    acc_row = await _bind_account(sess, msg, str(msg.get("name") or sess.name))
+                    if acc_row is None:
+                        await _send(ws, {"type": "error", "code": "no_account"})
+                        continue
+                    async with quick_queue.lock:
+                        await detach_current()
+                        quick_queue.remove_account(acc_row["account_id"])
+                        nm = _clean_name(msg.get("name") or acc_row["name"] or sess.name)
+                        fresh = await asyncio.to_thread(_db_account_by_id, acc_row["account_id"]) or acc_row
+                        now = time.monotonic()
+                        entry = {
+                            "sess": sess, "account_id": fresh["account_id"], "token": fresh["token"],
+                            "name": nm, "mode": mode, "bounty": int(fresh["bounty"]), "joined_at": now,
+                        }
+                        other = quick_queue.best_match(entry, now)
+                        if other is None:
+                            quick_queue.waiting.append(entry)
+                            await _send(ws, _account_msg(fresh))
+                            await _send(ws, {
+                                "type": "quick_waiting", "mode": mode, "bounty": int(fresh["bounty"]),
+                                "band": quick_queue.band_for(entry, now),
+                            })
+                        else:
+                            quick_queue.waiting.remove(other)
+                            host = other["sess"]
+                            host_tok = secrets.token_hex(8)
+                            guest_tok = secrets.token_hex(8)
+                            host_color = secrets.choice(("white", "black"))
+                            await _detach_session(host)
+                            new_code = await asyncio.to_thread(
+                                _db_create_room, other["name"], host_tok, other["mode"], host_color,
+                                other["account_id"], nm, guest_tok, fresh["account_id"],
+                            )
+                            hub.attach(new_code, 0, host.ws)
+                            hub.attach(new_code, 1, ws)
+                            host.code, host.seat, host.token, host.name = new_code, 0, host_tok, other["name"]
+                            sess.code, sess.seat, sess.token, sess.name = new_code, 1, guest_tok, nm
+                            hrow = await asyncio.to_thread(_db_account_by_id, other["account_id"]) or fresh
+                            host.account_id, host.account_row = hrow["account_id"], hrow
+                            sess.account_id, sess.account_row = fresh["account_id"], fresh
+                            await _send(host.ws, {
+                                "type": "room", "code": new_code, "seat": 0, "token": host_tok,
+                                "name": other["name"], "mode": other["mode"], "status": "playing",
+                                "color": _seat_color(host_color, 0), "opponent": nm,
+                                "opponent_online": True, "opponent_bounty": int(fresh["bounty"]),
+                                "moves": [], "quick": True, "account": _account_public(hrow),
+                                "claims": {"mine": "", "opponent": "", "status": ""}, "settled": False,
+                            })
+                            await _send(ws, {
+                                "type": "room", "code": new_code, "seat": 1, "token": guest_tok,
+                                "name": nm, "mode": other["mode"], "status": "playing",
+                                "color": _seat_color(host_color, 1), "opponent": other["name"],
+                                "opponent_online": True, "opponent_bounty": int(hrow["bounty"]),
+                                "moves": [], "quick": True, "account": _account_public(fresh),
+                                "claims": {"mine": "", "opponent": "", "status": ""}, "settled": False,
+                            })
+                            await _send(host.ws, {
+                                "type": "peer", "online": True, "seat": 1, "name": nm,
+                                "bounty": int(fresh["bounty"]),
+                            })
+                            await _send(ws, {
+                                "type": "peer", "online": True, "seat": 0, "name": other["name"],
+                                "bounty": int(hrow["bounty"]),
+                            })
+                elif mtype == "quick_cancel":
+                    quick_queue.remove_ws(ws)
+                    await _send(ws, {"type": "quick_left"})
                 elif mtype == "history":
-                    if not code:
+                    if not sess.code:
                         await _send(ws, {"type": "error", "code": "not_in_room"})
                         continue
-                    moves = await asyncio.to_thread(_db_moves, code)
+                    moves = await asyncio.to_thread(_db_moves, sess.code)
                     await _send(ws, {"type": "history", "moves": moves})
                 elif mtype == "leave":
                     await detach_current()
@@ -669,6 +1304,7 @@ async def _ws_session(ws: WebSocket, ip: str) -> None:
         print("[online] ws xato:", repr(exc), flush=True)
     finally:
         await detach_current()
+
 
 if __name__ == "__main__":
     # Lokal yoki oddiy VPS: python app.py (PORT muhit o'zgaruvchisi bo'lmasa 8765).
