@@ -388,6 +388,123 @@ async def main() -> None:
             err = await recv_type(lg1, "error")
             check("akkauntsiz o'yinda natija -> no_account", err.get("code") == "no_account", str(err))
 
+        # ---------------- LEADERBOARD: kunlik / haftalik / oylik / yillik ----------------
+        print("--- leaderboard (kunlik/haftalik/oylik/yillik) ---")
+
+        async def board_of(sock, period: str, token=None) -> dict:
+            msg = {"type": "leaderboard", "period": period}
+            if token is not None:
+                msg["account_token"] = token
+            await send(sock, msg)
+            return await recv_type(sock, "leaderboard")
+
+        async with websockets.connect(URL) as l1, websockets.connect(URL) as l2:
+            # Yangi akkauntlar: LBALPHA, LBBETA (bitta tasdiqlangan o'yin o'ynaydi), LBIDLE (o'ynamaydi)
+            lb_a = await account_of(l1, "", "LBALPHA")
+            lb_b = await account_of(l2, "", "LBBETA")
+            lb_c = await account_of(l1, "", "LBIDLE")
+            tok_la, tok_lb, tok_lc = lb_a.get("token", ""), lb_b.get("token", ""), lb_c.get("token", "")
+            # Xona `quick` orqali ochiladi (create limitini sarflamaydi): ikkalasi ham 100 Bounty.
+            await send(l1, {"type": "quick", "mode": "classic", "name": "LBALPHA", "account_token": tok_la})
+            await recv_type(l1, "quick_waiting")
+            await send(l2, {"type": "quick", "mode": "classic", "name": "LBBETA", "account_token": tok_lb})
+            r_l1 = await recv_type(l1, "room")
+            r_l2 = await recv_type(l2, "room")
+            code_lb = str(r_l1.get("code", ""))
+            await recv_type(l1, "peer")
+            await recv_type(l2, "peer")
+            check("leaderboard o'yini uchun xona tuzildi (quick: A seat 0, B seat 1)",
+                  bool(code_lb) and r_l1.get("code") == r_l2.get("code")
+                  and r_l1.get("seat") == 0 and r_l2.get("seat") == 1, f"{r_l1} / {r_l2}")
+            await send(l2, {"type": "result", "match_id": code_lb, "outcome": "loss"})
+            await recv_type(l2, "result_waiting")
+            await recv_type(l1, "result_claim")
+            await send(l1, {"type": "result", "match_id": code_lb, "outcome": "win"})
+            cf_l1 = await recv_type(l1, "result_confirmed")
+            cf_l2 = await recv_type(l2, "result_confirmed")
+            check("leaderboard o'yini tasdiqlandi: A win +50 (150), B loss -40 (60)",
+                  cf_l1.get("delta") == 50 and cf_l1.get("bounty") == 150
+                  and cf_l2.get("delta") == -40 and cf_l2.get("bounty") == 60, f"{cf_l1} / {cf_l2}")
+
+            # noto'g'ri davr
+            await send(l1, {"type": "leaderboard", "period": "hourly"})
+            err = await recv_type(l1, "error")
+            check("leaderboard: noto'g'ri davr -> bad_period", err.get("code") == "bad_period", str(err))
+
+            # anonim so'rov (yangi soket, akkaunt yo'q): me=null, barcha is_me=false
+            async with websockets.connect(URL) as l_anon:
+                day_anon = await board_of(l_anon, "daily")
+            anon_entries = day_anon.get("entries", [])
+            check("leaderboard (anonim): type=leaderboard, period=daily, me=null, is_me yo'q",
+                  day_anon.get("type") == "leaderboard" and day_anon.get("period") == "daily"
+                  and isinstance(anon_entries, list) and day_anon.get("me") is None
+                  and all(e.get("is_me") is False for e in anon_entries if isinstance(e, dict)),
+                  str(day_anon)[:300])
+
+            # A nuqtai nazari: daily
+            day_a = await board_of(l1, "daily", tok_la)
+            ents_a = day_a.get("entries", [])
+            idx_a = next((i for i, e in enumerate(ents_a) if e.get("account_id") == lb_a.get("account_id")), -1)
+            idx_b = next((i for i, e in enumerate(ents_a) if e.get("account_id") == lb_b.get("account_id")), -1)
+            ea = ents_a[idx_a] if idx_a >= 0 else {}
+            eb = ents_a[idx_b] if idx_b >= 0 else {}
+            check("daily (A): A va B jadvalda, o'sish +50 / -40, o'yinlar 1, A is_me=true, B is_me=false",
+                  idx_a >= 0 and idx_b >= 0 and ea.get("gain") == 50 and eb.get("gain") == -40
+                  and ea.get("is_me") is True and eb.get("is_me") is False
+                  and ea.get("rank") == idx_a + 1 and eb.get("rank") == idx_b + 1
+                  and ea.get("games") == 1 and ea.get("wins") == 1 and ea.get("losses") == 0
+                  and eb.get("games") == 1 and eb.get("wins") == 0 and eb.get("losses") == 1
+                  and ea.get("bounty") == 150 and eb.get("bounty") == 60
+                  and ea.get("title") == "" and len(ents_a) <= 20, f"{ea} / {eb}")
+            check("daily tartib: gain kamayish tartibida (A B dan oldin, rank 1..n)",
+                  idx_a < idx_b and all(
+                      ents_a[i].get("gain") >= ents_a[i + 1].get("gain") for i in range(len(ents_a) - 1))
+                  and [e.get("rank") for e in ents_a] == list(range(1, len(ents_a) + 1)),
+                  str([(e.get("rank"), e.get("name"), e.get("gain")) for e in ents_a])[:240])
+            check("daily (A): me — o'z qatori (rank, gain, is_me)",
+                  isinstance(day_a.get("me"), dict) and day_a["me"].get("rank") == idx_a + 1
+                  and day_a["me"].get("gain") == 50 and day_a["me"].get("account_id") == lb_a.get("account_id")
+                  and day_a["me"].get("is_me") is True and day_a.get("total", 0) >= 2,
+                  str(day_a.get("me")))
+            raw_day = json.dumps(day_a)
+            check("leaderboard javobida token/parol yo'q (na A, na B tokeni, na 'token' maydoni)",
+                  tok_la not in raw_day and tok_lb not in raw_day and '"token"' not in raw_day)
+
+            # B nuqtai nazari: is_me faqat B uchun
+            day_b = await board_of(l2, "daily", tok_lb)
+            eb_b = next((e for e in day_b.get("entries", []) if e.get("account_id") == lb_b.get("account_id")), {})
+            ea_b = next((e for e in day_b.get("entries", []) if e.get("account_id") == lb_a.get("account_id")), {})
+            check("daily (B): B is_me=true, A is_me=false, me.gain=-40",
+                  eb_b.get("is_me") is True and ea_b.get("is_me") is False
+                  and day_b.get("me", {}).get("gain") == -40
+                  and day_b.get("me", {}).get("account_id") == lb_b.get("account_id"),
+                  f"{eb_b} / {ea_b} / {day_b.get('me')}")
+
+            # Davrda o'ynamagan akkaunt: jadvalda yo'q, me.rank=0
+            day_c = await board_of(l1, "daily", tok_lc)
+            c_ids = [e.get("account_id") for e in day_c.get("entries", [])]
+            check("davrda o'ynamagan akkaunt jadvalda yo'q, me.rank=0 (gain 0, games 0)",
+                  lb_c.get("account_id") not in c_ids and day_c.get("me", {}).get("rank") == 0
+                  and day_c.get("me", {}).get("account_id") == lb_c.get("account_id")
+                  and day_c.get("me", {}).get("gain") == 0 and day_c.get("me", {}).get("games") == 0,
+                  str(day_c.get("me")))
+
+            # Noto'g'ri token: me=null, lekin jadval baribir qaytadi
+            day_bad = await board_of(l1, "daily", "zzzz-not-hex")
+            check("noto'g'ri token bilan: me=null, jadval baribir qaytadi",
+                  day_bad.get("me") is None and isinstance(day_bad.get("entries"), list)
+                  and len(day_bad.get("entries", [])) >= 1, str(day_bad)[:200])
+
+            # To'rt davrning barchasi: A jadvalda, gain=+50, since mavjud
+            for per in ("daily", "weekly", "monthly", "yearly"):
+                bd = await board_of(l1, per, tok_la)
+                ent = next((e for e in bd.get("entries", []) if e.get("account_id") == lb_a.get("account_id")), {})
+                check(f"davr '{per}': A jadvalda gain=+50, me.rank == A.rank, since bor",
+                      bd.get("type") == "leaderboard" and bd.get("period") == per
+                      and ent.get("gain") == 50 and bool(bd.get("since"))
+                      and bd.get("me", {}).get("rank") == ent.get("rank")
+                      and bd.get("me", {}).get("is_me") is True, str(bd)[:240])
+
         print("--- xavfsizlik ---")
         # 12) haddan tashqari katta xabar -> too_large va ulanish yopiladi
         async with websockets.connect(URL, max_size=None) as big:
