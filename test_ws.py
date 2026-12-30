@@ -157,6 +157,237 @@ async def main() -> None:
             check("guest ketgach host 'peer offline' oldi", peer_a.get("online") is False, str(peer_a))
 
         # ---------------- XAVFSIZLIK TEKSHIRUVLARI ----------------
+        # ---------------- RASMIY AKKAUNT + BOUNTY + TEZKOR O'YIN ----------------
+        print("--- rasmiy akkaunt / natija / tezkor o'yin ---")
+
+        async def account_of(sock, token: str = "", name: str = "T") -> dict:
+            await send(sock, {"type": "account", "token": token, "name": name})
+            return await recv_type(sock, "account")
+
+        async with websockets.connect(URL) as a1:
+            # A1) yangi akkaunt: 100 Bounty, token, account_id
+            acc_a = await account_of(a1, "", "ALPHA")
+            tok_a = acc_a.get("token", "")
+            check("yangi akkaunt: 100 Bounty, AC- ID, hex token, 0 statistika",
+                  acc_a.get("bounty") == 100 and str(acc_a.get("account_id", "")).startswith("AC-")
+                  and len(tok_a) >= 16 and acc_a.get("wins") == 0 and acc_a.get("losses") == 0
+                  and acc_a.get("draws") == 0 and acc_a.get("title") == "", str(acc_a))
+            acc_a2 = await account_of(a1, tok_a, "ALPHA2")
+            check("o'sha token -> o'sha akkaunt (ism yangilandi, Bounty o'zgarmadi)",
+                  acc_a2.get("account_id") == acc_a.get("account_id") and acc_a2.get("name") == "ALPHA2"
+                  and acc_a2.get("bounty") == 100, str(acc_a2))
+            acc_bad = await account_of(a1, "not-a-hex-token", "BAD")
+            check("noto'g'ri token -> yangi akkaunt beriladi", acc_bad.get("account_id") != acc_a.get("account_id")
+                  and len(acc_bad.get("token", "")) >= 16, str(acc_bad))
+            other_acc = await account_of(a1, "", "BETA")
+            tok_b = other_acc.get("token", "")
+            check("ikkinchi yangi akkaunt ham 100 Bounty", other_acc.get("bounty") == 100
+                  and other_acc.get("account_id") != acc_a.get("account_id"))
+
+            # B) Rasmiy o'yin: create/join account_token bilan, natija ikki tomondan tasdiqlanadi
+            await send(a1, {"type": "create", "name": "ALPHA2", "token": "tokR1", "mode": "classic",
+                            "color": "white", "account_token": tok_a})
+            r_a = await recv_type(a1, "room")
+            code_r = r_a.get("code", "")
+            check("create account_token bilan -> room + account (100 Bounty)",
+                  bool(code_r) and r_a.get("account", {}).get("account_id") == acc_a.get("account_id")
+                  and r_a.get("account", {}).get("bounty") == 100, str(r_a))
+
+            async with websockets.connect(URL) as b1:
+                await send(b1, {"type": "join", "code": code_r, "name": "BETA", "token": "tokR2",
+                                "account_token": tok_b})
+                r_b = await recv_type(b1, "room")
+                peer_a1 = await recv_type(a1, "peer")
+                check("join account_token bilan -> room (seat 1) + account BETA 100",
+                      r_b.get("seat") == 1 and r_b.get("account", {}).get("account_id") == other_acc.get("account_id")
+                      and r_b.get("account", {}).get("bounty") == 100 and peer_a1.get("online") is True, str(r_b))
+
+                # Faqat bitta tomon da'vo qilsa — Bounty hali o'zgarmaydi
+                await send(b1, {"type": "result", "match_id": code_r, "outcome": "loss",
+                                "pgn": "[Event \"Anime Chess\"]\n\n1. e4 e5 0-1\n"})
+                w_b = await recv_type(b1, "result_waiting")
+                hint_a = await recv_type(a1, "result_claim")
+                check("birinchi da'vo -> result_waiting (BETA) va raqibga result_claim ishorasi",
+                      w_b.get("match_id") == code_r and hint_a.get("outcome") == "loss", str(hint_a))
+                still_b = await account_of(b1, tok_b, "BETA")
+                check("bitta da'vodan keyin Bounty hali o'zgarmagan (100)", still_b.get("bounty") == 100, str(still_b))
+
+                # Ikkinchi tomon mos da'vo yuboradi -> ikkalasiga result_confirmed
+                await send(a1, {"type": "result", "match_id": code_r, "outcome": "win"})
+                c_a = await recv_type(a1, "result_confirmed")
+                c_b = await recv_type(b1, "result_confirmed")
+                check("A tasdiq: win +50, 100 -> 150, wins 1, opponent BETA 60",
+                      c_a.get("outcome") == "win" and c_a.get("delta") == 50 and c_a.get("before") == 100
+                      and c_a.get("after") == 150 and c_a.get("bounty") == 150 and c_a.get("wins") == 1
+                      and c_a.get("losses") == 0 and c_a.get("opponent") == "BETA"
+                      and c_a.get("opponent_bounty") == 60 and c_a.get("account_id") == acc_a.get("account_id"),
+                      str(c_a))
+                check("B tasdiq: loss -40, 100 -> 60, losses 1, opponent ALPHA2 150",
+                      c_b.get("outcome") == "loss" and c_b.get("delta") == -40 and c_b.get("before") == 100
+                      and c_b.get("after") == 60 and c_b.get("bounty") == 60 and c_b.get("losses") == 1
+                      and c_b.get("wins") == 0 and c_b.get("opponent") == "ALPHA2"
+                      and c_b.get("opponent_bounty") == 150 and c_b.get("account_id") == other_acc.get("account_id"),
+                      str(c_b))
+
+                # Takroriy xabar: ikki marta mukofot yo'q
+                await send(a1, {"type": "result", "match_id": code_r, "outcome": "win"})
+                c_a2 = await recv_type(a1, "result_confirmed")
+                check("takroriy result -> yana tasdiq, lekin Bounty 150 va wins 1 (mukofot ikki marta emas)",
+                      c_a2.get("delta") == 50 and c_a2.get("before") == 100 and c_a2.get("after") == 150
+                      and c_a2.get("bounty") == 150 and c_a2.get("wins") == 1, str(c_a2))
+                await send(a1, {"type": "result", "match_id": code_r, "outcome": "loss"})
+                c_a3 = await recv_type(a1, "result_confirmed")
+                check("tasdiqlangan o'yindan keyin boshqa natija ham natijani o'zgartirmaydi (yana win, 150)",
+                      c_a3.get("outcome") == "win" and c_a3.get("bounty") == 150 and c_a3.get("wins") == 1, str(c_a3))
+                acc_now_a = await account_of(a1, tok_a, "ALPHA2")
+                acc_now_b = await account_of(b1, tok_b, "BETA")
+                check("akkauntlar DB da: A 150 (1 win, 0 loss), B 60 (1 loss, 0 win)",
+                      acc_now_a.get("bounty") == 150 and acc_now_a.get("wins") == 1 and acc_now_a.get("losses") == 0
+                      and acc_now_b.get("bounty") == 60 and acc_now_b.get("losses") == 1
+                      and acc_now_b.get("wins") == 0, f"{acc_now_a} / {acc_now_b}")
+                # Xato match_id / xato outcome
+                await send(a1, {"type": "result", "match_id": "ZZZZZZ", "outcome": "win"})
+                err = await recv_type(a1, "error")
+                check("boshqa o'yin ID uchun natija -> bad_match", err.get("code") == "bad_match", str(err))
+                await send(a1, {"type": "result", "match_id": code_r, "outcome": "hack"})
+                err = await recv_type(a1, "error")
+                check("noma'lum outcome -> bad_result", err.get("code") == "bad_result", str(err))
+
+                # D) Da'volar mos kelmasa -> disputed, Bounty o'zgarmaydi
+                await send(a1, {"type": "create", "name": "ALPHA2", "token": "tokD1", "mode": "classic",
+                                "color": "white", "account_token": tok_a})
+                r_d = await recv_type(a1, "room")
+                code_d = r_d.get("code", "")
+                await send(b1, {"type": "join", "code": code_d, "name": "BETA", "token": "tokD2",
+                                "account_token": tok_b})
+                r_d2 = await recv_type(b1, "room")
+                check("dispute xonasi tuzildi (yangi kod, seat 1)", r_d2.get("seat") == 1
+                      and r_d2.get("code") == code_d and code_d != code_r, str(r_d2))
+                await send(a1, {"type": "result", "match_id": code_d, "outcome": "win"})
+                await recv_type(a1, "result_waiting")
+                await recv_type(b1, "result_claim")
+                await send(a1, {"type": "result", "match_id": code_d, "outcome": "loss"})
+                err = await recv_type(a1, "error")
+                check("kutilayotganda qarama-qarshi da'vo -> already_claimed",
+                      err.get("code") == "already_claimed", str(err))
+                await send(b1, {"type": "result", "match_id": code_d, "outcome": "win"})
+                d_a = await recv_type(a1, "result_disputed")
+                d_b = await recv_type(b1, "result_disputed")
+                check("mos kelmaydigan da'volar (win/win) -> ikkalasiga result_disputed",
+                      d_a.get("match_id") == code_d and d_b.get("match_id") == code_d, f"{d_a} / {d_b}")
+                acc_now_b = await account_of(b1, tok_b, "BETA")
+                acc_now_a = await account_of(a1, tok_a, "ALPHA2")
+                check("disputed o'yin Bounty/statistikani o'zgartirmaydi", acc_now_a.get("bounty") == 150
+                      and acc_now_a.get("wins") == 1 and acc_now_b.get("bounty") == 60
+                      and acc_now_b.get("losses") == 1, f"{acc_now_a} / {acc_now_b}")
+                await send(a1, {"type": "result", "match_id": code_d, "outcome": "win"})
+                d_a2 = await recv_type(a1, "result_disputed")
+                check("disputed o'yin yakuniy (qayta da'vo ham disputed)", d_a2.get("type") == "result_disputed",
+                      str(d_a2))
+
+                # E) Tezkor o'yin: eng yaqin Bounty (150 va 60, farq 90 <= 100)
+                await send(a1, {"type": "quick", "mode": "classic", "name": "ALPHA2", "account_token": tok_a})
+                qw_a = await recv_type(a1, "quick_waiting")
+                check("quick (A, 150) -> quick_waiting, band 100",
+                      qw_a.get("type") == "quick_waiting" and qw_a.get("bounty") == 150
+                      and qw_a.get("band") == 100.0 and qw_a.get("mode") == "classic", str(qw_a))
+                await send(b1, {"type": "quick", "mode": "classic", "name": "BETA", "account_token": tok_b})
+                qr_a = await recv_type(a1, "room")
+                qr_b = await recv_type(b1, "room")
+                check("quick (B, 60) -> A bilan mos: bitta xona, quick=true, seat 0/1",
+                      bool(qr_a.get("code")) and qr_a.get("code") == qr_b.get("code") and qr_a.get("quick") is True
+                      and qr_b.get("quick") is True and qr_a.get("seat") == 0 and qr_b.get("seat") == 1
+                      and qr_a.get("status") == "playing" and qr_b.get("status") == "playing",
+                      f"{qr_a} / {qr_b}")
+                check("quick mosligi: raqiblar va Bountylar to'g'ri (A 150 -> raqib 60; B 60 -> raqib 150)",
+                      qr_a.get("opponent") == "BETA" and qr_a.get("opponent_bounty") == 60
+                      and qr_b.get("opponent") == "ALPHA2" and qr_b.get("opponent_bounty") == 150
+                      and qr_a.get("account", {}).get("bounty") == 150 and qr_b.get("account", {}).get("bounty") == 60,
+                      f"{qr_a} / {qr_b}")
+                check("quick: ranglar qarama-qarshi (biriga white, biriga black)",
+                      {qr_a.get("color"), qr_b.get("color")} == {"white", "black"})
+                qp_a = await recv_type(a1, "peer")
+                qp_b = await recv_type(b1, "peer")
+                check("quick: ikkalasi 'peer online' oldi", qp_a.get("online") is True and qp_b.get("online") is True,
+                      f"{qp_a} / {qp_b}")
+                check("quick xonasida da'vo yo'q, yakunlanmagan", qr_a.get("settled") is False
+                      and qr_a.get("claims", {}).get("mine") == "", str(qr_a.get("claims")))
+                code_q = str(qr_a.get("code", ""))
+                # Tezkor o'yin tugagach: natija ikki tomondan -> tasdiq (A 150 loss -40 -> 110; B 60 timeout_win +40 -> 100)
+                await send(b1, {"type": "result", "match_id": code_q, "outcome": "timeout_win"})
+                await recv_type(b1, "result_waiting")
+                await recv_type(a1, "result_claim")
+                await send(a1, {"type": "result", "match_id": code_q, "outcome": "loss"})
+                qc_a = await recv_type(a1, "result_confirmed")
+                qc_b = await recv_type(b1, "result_confirmed")
+                check("quick o'yin natijasi: A loss -40 -> 110, B timeout_win +40 -> 100",
+                      qc_a.get("outcome") == "loss" and qc_a.get("delta") == -40 and qc_a.get("bounty") == 110
+                      and qc_b.get("outcome") == "timeout_win" and qc_b.get("delta") == 40
+                      and qc_b.get("bounty") == 100, f"{qc_a} / {qc_b}")
+
+                # E2) Boshqa rejim (full) classic navbatdagi bilan moslashmaydi; bekor qilish
+                await send(a1, {"type": "quick", "mode": "full", "account_token": tok_a})
+                await recv_type(a1, "quick_waiting")
+                await send(b1, {"type": "quick", "mode": "classic", "account_token": tok_b})
+                qw_b = await recv_type(b1, "quick_waiting")
+                check("turli rejim (A full, B classic) moslashmaydi — ikkalasi kutmoqda",
+                      qw_b.get("type") == "quick_waiting" and qw_b.get("mode") == "classic", str(qw_b))
+                await send(b1, {"type": "quick_cancel"})
+                ql_b = await recv_type(b1, "quick_left")
+                await send(a1, {"type": "quick_cancel"})
+                ql_a = await recv_type(a1, "quick_left")
+                check("quick_cancel -> quick_left", ql_a.get("type") == "quick_left"
+                      and ql_b.get("type") == "quick_left")
+                # B navbatda full rejimda; A (full) qayta navbatga tursa — yangi xona
+                await send(b1, {"type": "quick", "mode": "full", "account_token": tok_b})
+                await recv_type(b1, "quick_waiting")
+                await send(a1, {"type": "quick", "mode": "full", "account_token": tok_a})
+                m_a = await recv_type(a1, "room")
+                m_b = await recv_type(b1, "room")
+                check("full rejimda A va B qayta moslashdi (yangi xona)",
+                      bool(m_a.get("code")) and m_a.get("code") == m_b.get("code")
+                      and m_a.get("code") != code_q, str(m_a))
+                code_q2 = str(m_a.get("code", ""))
+
+                # E3) Qayta ulanish (resume): tasdiqlangan natija ham qaytadi (result)
+                async with websockets.connect(URL) as a3:
+                    await send(a3, {"type": "resume", "code": code_q, "token": qr_a.get("token")})
+                    rr = await recv_type(a3, "room")
+                    check("resume (avvalgi tasdiqlangan xona): account + settled + result payload",
+                          rr.get("settled") is True and rr.get("result", {}).get("outcome") == "loss"
+                          and rr.get("result", {}).get("bounty") == 110 and rr.get("result", {}).get("delta") == -40
+                          and rr.get("account", {}).get("account_id") == acc_a.get("account_id"), str(rr))
+                    await recv_type(b1, "peer")
+                    # A hozirgi xonaga (code_q2) qaytadi
+                    await send(a3, {"type": "resume", "code": code_q2, "token": m_a.get("token")})
+                    rr2 = await recv_type(a3, "room")
+                    check("resume joriy xonaga: seat m_a bilan bir xil (A ikkinchi qo'shilgani uchun 1), claims bo'sh, settled=false",
+                          rr2.get("code") == code_q2 and rr2.get("seat") == m_a.get("seat") and rr2.get("settled") is False
+                          and rr2.get("claims", {}).get("mine") == "", str(rr2))
+                    await recv_type(b1, "peer")
+                    # a3 yangi ulanish; A va B o'rtasidagi o'yin natijasi tasdiqlanadi
+                    await send(a3, {"type": "result", "match_id": code_q2, "outcome": "win"})
+                    await recv_type(a3, "result_waiting")
+                    await recv_type(b1, "result_claim")
+                    await send(b1, {"type": "result", "match_id": code_q2, "outcome": "loss"})
+                    f_a = await recv_type(a3, "result_confirmed")
+                    f_b = await recv_type(b1, "result_confirmed")
+                    check("resume dan keyin ham natija tasdiqlanadi: A 110 + 50 = 160, B 100 - 40 = 60",
+                          f_a.get("outcome") == "win" and f_a.get("delta") == 50 and f_a.get("before") == 110
+                          and f_a.get("bounty") == 160 and f_b.get("outcome") == "loss"
+                          and f_b.get("delta") == -40 and f_b.get("bounty") == 60, f"{f_a} / {f_b}")
+
+        # E4) Eski (akkauntsiz) xona: natija yuborilsa -> no_account, Bounty o'zgarmaydi
+        async with websockets.connect(URL) as lg1:
+            await send(lg1, {"type": "create", "name": "LEG1", "token": "tokL1", "mode": "classic"})
+            rl = await recv_type(lg1, "room")
+            code_l = str(rl.get("code", ""))
+            check("akkauntsiz (eski uslub) xona yaratildi, account maydoni yo'q",
+                  bool(code_l) and "account" not in rl, str(rl))
+            await send(lg1, {"type": "result", "match_id": code_l, "outcome": "win"})
+            err = await recv_type(lg1, "error")
+            check("akkauntsiz o'yinda natija -> no_account", err.get("code") == "no_account", str(err))
+
         print("--- xavfsizlik ---")
         # 12) haddan tashqari katta xabar -> too_large va ulanish yopiladi
         async with websockets.connect(URL, max_size=None) as big:
