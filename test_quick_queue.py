@@ -1,0 +1,133 @@
+"""Anime Chess onlayn serveri — Bounty qoidalari va tezkor o'yin navbati unit testlari.
+
+Ishga tushirish (server kerak emas, DB kerak emas):
+    .venv\\Scripts\\python.exe test_quick_queue.py
+"""
+from __future__ import annotations
+
+import sys
+
+import app
+
+passed = 0
+failed = 0
+
+
+def check(label: str, ok: bool, detail: str = "") -> None:
+    global passed, failed
+    if ok:
+        passed += 1
+        print(f"  [OK] {label}")
+    else:
+        failed += 1
+        print(f"  [XATO] {label}" + (f" -> {detail}" if detail else ""))
+
+
+class FakeWS:
+    pass
+
+
+def mk(ws, acc: str, bounty: int, mode: str = "full", joined: float = 0.0) -> dict:
+    return {"sess": app.Session(ws, "127.0.0.1"), "account_id": acc, "token": "a" * 16,
+            "name": acc, "mode": mode, "bounty": bounty, "joined_at": joined}
+
+
+def test_bounty_rules() -> None:
+    print("--- Bounty qoidalari (100-899 / 900+) ---")
+    check("yangi akkaunt 100 Bounty", app.START_BOUNTY == 100)
+    check("100 + win = +50", app.bounty_delta(100, "win") == 50)
+    check("100 + loss = -40", app.bounty_delta(100, "loss") == -40)
+    check("100 + draw = +5", app.bounty_delta(100, "draw") == 5)
+    check("100 + timeout_win = +40", app.bounty_delta(100, "timeout_win") == 40)
+    check("899 (eski diapazon) + win = +50", app.bounty_delta(899, "win") == 50
+          and 899 + app.bounty_delta(899, "win") == 949)
+    check("890 + win = 940", 890 + app.bounty_delta(890, "win") == 940)
+    check("900+ win = +25", app.bounty_delta(900, "win") == 25 and app.bounty_delta(940, "win") == 25)
+    check("900+ loss = -15", app.bounty_delta(900, "loss") == -15 and app.bounty_delta(3800, "loss") == -15)
+    check("900+ draw = -1", app.bounty_delta(900, "draw") == -1 and app.bounty_delta(5000, "draw") == -1)
+    check("900+ timeout_win = +20", app.bounty_delta(900, "timeout_win") == 20)
+    check("Bounty manfiy bo'lmaydi: 10 + loss = -10 (0 ga)", app.bounty_delta(10, "loss") == -10)
+    check("Bounty manfiy bo'lmaydi: 0 + loss = 0", app.bounty_delta(0, "loss") == 0)
+    check("noma'lum natija = 0", app.bounty_delta(500, "hack") == 0)
+    check("OUTCOMES: win, loss, draw, timeout_win", tuple(app.OUTCOMES) == ("win", "loss", "draw", "timeout_win"))
+
+
+def test_titles() -> None:
+    print("--- Unvon kodlari ---")
+    for b, want in ((0, ""), (2999, ""), (3000, "ss"), (3799, "ss"), (3800, "dp"), (4199, "dp"),
+                    (4200, "kf"), (4999, "kf"), (5000, "pk"), (99999, "pk")):
+        check(f"title_code({b}) == '{want}'", app.title_code(b) == want, app.title_code(b))
+
+
+def test_agree_pairs() -> None:
+    print("--- Natija da'volari mosligi ---")
+    check("win/loss mos", ("win", "loss") in app.AGREE and ("loss", "win") in app.AGREE)
+    check("draw/draw mos", ("draw", "draw") in app.AGREE)
+    check("timeout_win/loss mos", ("timeout_win", "loss") in app.AGREE and ("loss", "timeout_win") in app.AGREE)
+    check("win/win mos emas", ("win", "win") not in app.AGREE)
+    check("timeout_win/win mos emas", ("timeout_win", "win") not in app.AGREE)
+    check("draw/loss mos emas", ("draw", "loss") not in app.AGREE)
+
+
+def test_clean_token() -> None:
+    print("--- Token tekshiruvi ---")
+    check("32 hex token qabul qilinadi (kichik harfga)", app._clean_token("AB" * 16) == "ab" * 16)
+    check("juda qisqa token rad etiladi", app._clean_token("abc123") == "")
+    check("hex bo'lmagan token rad etiladi", app._clean_token("z" * 32) == "")
+    check("bo'sh/None token rad etiladi", app._clean_token("") == "" and app._clean_token(None) == "")
+
+
+def test_quick_queue() -> None:
+    print("--- Tezkor o'yin navbati ---")
+    q = app.QuickQueue()
+    w60 = mk(FakeWS(), "A60", 60);
+    w300 = mk(FakeWS(), "A300", 300)
+    q.waiting = [w60, w300]
+    new250 = mk(FakeWS(), "A250", 250)
+    check("eng yaqin Bounty tanlanadi (250 -> 300, 60 emas)", q.best_match(new250, 0.0) is w300)
+    new100 = mk(FakeWS(), "A100", 100)
+    check("100 -> 60 (farq 40), 300 emas", q.best_match(new100, 0.0) is w60)
+    new500 = mk(FakeWS(), "A500", 500)
+    check("diapazondan tashqarida (500, farq 200 > 100) -> raqib yo'q", q.best_match(new500, 0.0) is None)
+    check("bir xil akkaunt o'zi bilan moslashmaydi", q.best_match(mk(FakeWS(), "A60", 60), 0.0) is None)
+    check("turli rejim moslashmaydi (full vs classic)",
+          q.best_match(mk(FakeWS(), "AX", 300, mode="classic"), 0.0) is None)
+    # Diapazon vaqt bilan kengayadi: 60 sekund kutgan 60-Bounty o'yinchi 200 farqni ham qamraydi
+    check("band(0 s) = 100", q.band_for(w60, 0.0) == 100.0)
+    check("band(5 s) = 150", q.band_for(w60, 5.0) == 150.0)
+    check("band(10 s) = 200", q.band_for(w60, 10.0) == 200.0)
+    check("band maksimal chegaradan oshmaydi", q.band_for(w60, 10 ** 9) == float(app.QUICK_BAND_MAX))
+    q2 = app.QuickQueue()
+    q2.waiting = [mk(FakeWS(), "B60", 60)]
+    new400 = mk(FakeWS(), "A400", 400)   # 60 bilan farq 340
+    check("340 farq 0 s da mos emas", q2.best_match(new400, 0.0) is None)
+    check("kutish bilan (30 s, band 400) 340 farqli raqib topiladi", q2.best_match(new400, 30.0) is q2.waiting[0])
+    check("diapazon ichida eng yaqini: 450 -> 300 (150 farq, 5 s da band 150), 60 emas",
+          q.best_match(mk(FakeWS(), "A450", 450), 5.0) is w300)
+    # Navbatdan chiqarish
+    ws_a = w60["sess"].ws
+    q.remove_ws(ws_a)
+    check("remove_ws ulanishni navbatdan chiqaradi", all(e is not w60 for e in q.waiting) and len(q.waiting) == 1)
+    q.remove_account("A300")
+    check("remove_account akkauntni navbatdan chiqaradi", len(q.waiting) == 0)
+    # Bir o'yinchi ikki marta navbatda turmaydi: remove_account + remove_ws dan keyin yagona yozuv
+    w = mk(FakeWS(), "DUP", 100)
+    q.waiting = [w]
+    q.remove_account("DUP")
+    q.waiting.append(w)
+    check("qayta navbatga turish eski yozuvni almashtiradi (bitta yozuv)", len(q.waiting) == 1)
+
+
+def main() -> None:
+    print("=== SERVER: BOUNTY QOIDALARI + QUICK QUEUE UNIT TESTI ===")
+    test_bounty_rules()
+    test_titles()
+    test_agree_pairs()
+    test_clean_token()
+    test_quick_queue()
+    print(f"=== NATIJA: {passed} o'tdi, {failed} xato ===")
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()
