@@ -537,6 +537,93 @@ async def main() -> None:
                       and bd.get("me", {}).get("rank") == ent.get("rank")
                       and bd.get("me", {}).get("is_me") is True, str(bd)[:240])
 
+        # ---------------- O'YINNI TASHLAB KETISH (abandon) + DEV set_bounty ----------------
+        print("--- abandon (abort / loss) va set_bounty ---")
+        async with websockets.connect(URL) as d1, websockets.connect(URL) as d2:
+            dn_a = await account_of(d1, "", "ABANDONA")
+            dn_b = await account_of(d2, "", "ABANDONB")
+            tok_da, tok_db = dn_a.get("token", ""), dn_b.get("token", "")
+            # set_bounty: oddiy akkauntga taqiqlangan
+            await send(d1, {"type": "set_bounty", "bounty": 500, "account_token": tok_da})
+            err = await recv_type(d1, "error")
+            check("set_bounty oddiy akkauntga -> forbidden", err.get("code") == "forbidden", str(err))
+            # "destroyer" akkaunti: ruxsat (Bounty oshadi, peak yangilanadi; pasaytirilsa peak saqlanadi)
+            dst = await account_of(d1, "", "destroyer")
+            tok_ds = dst.get("token", "")
+            await send(d1, {"type": "set_bounty", "bounty": 1234, "account_token": tok_ds})
+            st_acc = await recv_type(d1, "account")
+            check("set_bounty destroyer -> account bounty 1234, peak 1234",
+                  st_acc.get("name") == "destroyer" and st_acc.get("bounty") == 1234
+                  and st_acc.get("peak_bounty") == 1234, str(st_acc))
+            await send(d1, {"type": "set_bounty", "bounty": -5, "account_token": tok_ds})
+            err = await recv_type(d1, "error")
+            check("set_bounty manfiy -> bad_bounty", err.get("code") == "bad_bounty", str(err))
+            await send(d1, {"type": "set_bounty", "bounty": 100, "account_token": tok_ds})
+            st_acc2 = await recv_type(d1, "account")
+            check("set_bounty pasaytirish: bounty 100, peak 1234 saqlanadi",
+                  st_acc2.get("bounty") == 100 and st_acc2.get("peak_bounty") == 1234, str(st_acc2))
+
+            # --- 1) 10 yurishdan kam: o'yin bekor ("abort"), chiqqan -40, raqib 0
+            await send(d1, {"type": "quick", "mode": "classic", "name": "ABANDONA", "account_token": tok_da})
+            await recv_type(d1, "quick_waiting")
+            await send(d2, {"type": "quick", "mode": "classic", "name": "ABANDONB", "account_token": tok_db})
+            qa = await recv_type(d1, "room")
+            qb = await recv_type(d2, "room")
+            await recv_type(d1, "peer")
+            await recv_type(d2, "peer")
+            check("abandon uchun quick xona tuzildi", bool(qa.get("code")) and qa.get("code") == qb.get("code")
+                  and qa.get("quick") is True, f"{qa} / {qb}")
+            # bazada 2 ta yurish bor
+            for ply in (0, 1):
+                await send(d1, {"type": "relay", "data": {"type": "move", "ply": ply,
+                    "move": {"from": 52, "to": 36, "cap_sq": -1}, "chain_to": -1}})
+                await recv_type(d2, "relay")
+            # mijoz "aborted": False, moves: 50 desa ham server BAZADAGI 2 yurishga qaraydi -> abort
+            await send(d1, {"type": "abandon", "aborted": False, "moves": 50, "account_token": tok_da})
+            ab_d1 = await recv_type(d1, "abandoned")
+            rl_d2 = await recv_type(d2, "relay")
+            rc_d2 = await recv_type(d2, "result_confirmed")
+            check("abandon (<10 yurish): chiqqanga 'abandoned', aborted=True, bounty 60, losses 0",
+                  ab_d1.get("aborted") is True and ab_d1.get("account", {}).get("bounty") == 60
+                  and ab_d1.get("account", {}).get("losses") == 0, str(ab_d1))
+            check("abandon (<10): raqibga relay state finished reason=abort result=0",
+                  rl_d2.get("data", {}).get("type") == "state"
+                  and rl_d2.get("data", {}).get("status") == "finished"
+                  and rl_d2.get("data", {}).get("reason") == "abort"
+                  and rl_d2.get("data", {}).get("result") == "0", str(rl_d2))
+            check("abandon (<10): raqib result_confirmed outcome=abort delta 0, bounty 100, wins 0, losses 0",
+                  rc_d2.get("outcome") == "abort" and rc_d2.get("delta") == 0 and rc_d2.get("bounty") == 100
+                  and rc_d2.get("wins") == 0 and rc_d2.get("losses") == 0, str(rc_d2))
+
+            # --- 2) 10+ yurish: chiqqan mag'lubiyat (FIXED -40), raqib g'alaba (+50)
+            await send(d1, {"type": "quick", "mode": "full", "name": "ABANDONA", "account_token": tok_da})
+            await recv_type(d1, "quick_waiting")
+            await send(d2, {"type": "quick", "mode": "full", "name": "ABANDONB", "account_token": tok_db})
+            qa2 = await recv_type(d1, "room")
+            qb2 = await recv_type(d2, "room")
+            await recv_type(d1, "peer")
+            await recv_type(d2, "peer")
+            check("abandon (10+) uchun yangi quick xona", bool(qa2.get("code")) and qa2.get("code") == qb2.get("code")
+                  and qa2.get("code") != qa.get("code") and qa2.get("quick") is True, str(qa2))
+            for ply in range(10):
+                sender, receiver = (d1, d2) if ply % 2 == 0 else (d2, d1)
+                await send(sender, {"type": "relay", "data": {"type": "move", "ply": ply,
+                    "move": {"from": 52, "to": 36, "cap_sq": -1}, "chain_to": -1}})
+                await recv_type(receiver, "relay")
+            await send(d2, {"type": "abandon", "account_token": tok_db})
+            ab2 = await recv_type(d2, "abandoned")
+            rl1 = await recv_type(d1, "relay")
+            rc1 = await recv_type(d1, "result_confirmed")
+            exp_res = "1" if qa2.get("color") == "white" else "-1"
+            check("abandon (10+ yurish): chiqqan B aborted=False, -40 -> 60, losses 1",
+                  ab2.get("aborted") is False and ab2.get("account", {}).get("bounty") == 60
+                  and ab2.get("account", {}).get("losses") == 1, str(ab2))
+            check("abandon (10+): qolgan A g'alaba +50 -> 110, wins 1; relay reason=abandon, result raqib rangi",
+                  rc1.get("outcome") == "win" and rc1.get("delta") == 50 and rc1.get("bounty") == 110
+                  and rc1.get("wins") == 1 and rc1.get("rated") is True
+                  and rl1.get("data", {}).get("reason") == "abandon"
+                  and rl1.get("data", {}).get("result") == exp_res, f"{rc1} / {rl1}")
+
         print("--- xavfsizlik ---")
         # 12) haddan tashqari katta xabar -> too_large va ulanish yopiladi
         async with websockets.connect(URL, max_size=None) as big:
