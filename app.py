@@ -41,6 +41,13 @@ Protokol (JSON matn, /ws):
         <- {"type":"quick_waiting","mode","bounty","band"}       (raqib kutilmoqda)
         <- {"type":"room",...,"quick":true,"opponent_bounty":...} (mos raqib topildi — ikkalasiga)
   C->S  {"type":"quick_cancel"}               <- {"type":"quick_left"}
+  C->S  {"type":"abandon","aborted"?,"moves"?,"account_token"?}   (o'yinni tashlab ketish)
+        (yurishlar soni bazadan: <10 -> "abort" ikkala tomonga, chiqqanga -40, raqibga 0;
+         >=10 -> chiqqanga "loss" FIXED -40, raqibga "win" (+50/+25). Quick emas xonada 0)
+        <- raqibga relay {"type":"state","status":"finished","result":"1|-1|0","reason":"abort|abandon"}
+        <- ikkala tomonga {"type":"result_confirmed",...}; chiqqanga {"type":"abandoned","account":{...}}
+  C->S  {"type":"set_bounty","bounty":N,"account_token"?}   (FAQAT "destroyer" egasi akkaunti)
+        <- {"type":"account",...} | {"type":"error","code":"forbidden|bad_bounty"}
   C->S  {"type":"leaderboard","period":"daily|weekly|monthly|yearly","account_token"?}
         <- {"type":"leaderboard","period","since","total","entries":[
               {"rank","account_id","name","bounty","peak_bounty","title","gain","games",
@@ -113,6 +120,13 @@ BOUNTY_FLOOR = 0                   # Bounty manfiy bo'lmaydi
 DELTAS_LOW = {"win": 50, "loss": -40, "draw": 5, "timeout_win": 40}
 DELTAS_HIGH = {"win": 25, "loss": -15, "draw": -1, "timeout_win": 20}
 OUTCOMES = ("win", "loss", "draw", "timeout_win")
+# --- O'yinni tashlab ketish (abandon): jarima HAR DOIM -40 (diapazonga qaramay), floor 0 ---
+ABANDON_DELTA = -40
+ABANDON_ABORT_MOVES = 10           # bundan kam yurish bilan chiqilsa — o'yin bekor qilinadi ("abort")
+# --- Dev/test: Bounty'ni qo'lda faqat shu nomli akkauntlar o'zgartira oladi ---
+# Egasi akkauntining nomi "DESTROYTER" (profil shu nom bilan bog'langan); "destroyer" ham qabul qilinadi.
+DEV_BOUNTY_ACCOUNTS = {"destroyer", "destroyter"}
+DEV_BOUNTY_MAX = 10000000
 # Oq va Qora da'volari mos kelishi kerak bo'lgan juftliklar:
 AGREE = {("win", "loss"), ("loss", "win"), ("draw", "draw"),
          ("timeout_win", "loss"), ("loss", "timeout_win")}
@@ -120,7 +134,7 @@ TITLES = ((5000, "pk"), (4200, "kf"), (3800, "dp"), (3000, "ss"))   # (min bount
 MAX_PGN_CHARS = 4000
 FARM_PAIR_LIMIT = 5                # bir soatda bir juftlikning tasdiqlangan o'yinlari (farming monitoringi)
 FARM_WINDOW_SEC = 3600
-QUICK_LIMIT = 12                   # 30 s oynada quick so'rovlari
+QUICK_LIMIT = 20                   # 30 s oynada quick so'rovlari (umumiy NAT ortidagi o'yinchilar uchun zaxira)
 ACCOUNT_LIMIT = 30                 # 30 s oynada account so'rovlari
 RESULT_LIMIT = 20                  # 30 s oynada result da'volari
 QUICK_BAND_BASE = 100              # tezkor o'yinda Bounty farqi: boshlang'ich kenglik
@@ -781,6 +795,135 @@ def _db_result_claim(code: str, seat: int, outcome: str, pgn: str) -> dict:
         return {"status": "confirmed", "events": events}
 
 
+def _abandon_delta(bounty: int) -> int:
+    """Tashlab ketish jarimasi: har doim -40 (diapazonga qaramay), Bounty 0 dan pastga tushmaydi."""
+    d = ABANDON_DELTA
+    if bounty + d < BOUNTY_FLOOR:
+        d = BOUNTY_FLOOR - bounty
+    return d
+
+
+def _db_abandon(code: str, seat: int, aborted: bool) -> dict:
+    """O'yinchi o'yinni tashlab ketdi (bosh menyuga chiqib ✕ bosdi yoki 30 s javob bermadi).
+
+    `aborted=True` (yurishlar < 10): ikkala tomon natijasi "abort" — chiqqan tomon -40
+    (floor 0), qolgan tomon 0 (statistika o'zgarmaydi). `aborted=False` (10+ yurish):
+    chiqqan tomon "loss" (FIXED -40, losses+1), qolgan tomon "win" (oddiy +50/+25, wins+1).
+    Quick bo'lmagan xonada (quick=False) Bounty/statistika o'zgarmaydi.
+    Qaytaradi: {"status": "confirmed"|"duplicate"|"disputed"|"bad_match",
+                "events": [...], "account": dict|None, "aborted": bool}
+    """
+    with _connect() as conn:
+        room = conn.execute("SELECT * FROM rooms WHERE code = %s", (code,)).fetchone()
+        if room is None:
+            return {"status": "bad_match", "events": [], "account": None, "aborted": aborted}
+        host_white = room["host_color"] != "black"
+        seat_white = (seat == 0) == host_white
+        acc_id = room["host_account"] if seat == 0 else room["guest_account"]
+
+        def _acc_public(a_id: str | None) -> dict | None:
+            if not a_id:
+                return None
+            r = conn.execute("SELECT * FROM accounts WHERE account_id = %s", (a_id,)).fetchone()
+            return _account_public(r) if r is not None else None
+
+        m = conn.execute("SELECT * FROM matches WHERE code = %s FOR UPDATE", (code,)).fetchone()
+        if m is None:
+            conn.execute(
+                "INSERT INTO matches(code, mode, white_account, black_account, white_name, black_name) "
+                "VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (code) DO NOTHING",
+                (code, room["mode"],
+                 room["host_account"] if host_white else room["guest_account"],
+                 room["guest_account"] if host_white else room["host_account"],
+                 room["host_name"] if host_white else (room["guest_name"] or ""),
+                 (room["guest_name"] or "") if host_white else room["host_name"]),
+            )
+            m = conn.execute("SELECT * FROM matches WHERE code = %s FOR UPDATE", (code,)).fetchone()
+        if m["status"] in ("confirmed", "disputed"):
+            events = []
+            if m["status"] == "confirmed":
+                for s in (0, 1):
+                    p = _db_result_payload(conn, code, s, room, m)
+                    if p is not None:
+                        events.append({"seat": s, "payload": p})
+            conn.commit()
+            return {"status": m["status"], "events": events, "account": _acc_public(acc_id),
+                    "aborted": aborted}
+        my_out, opp_out = ("abort", "abort") if aborted else ("loss", "win")
+        w_out = my_out if seat_white else opp_out
+        b_out = opp_out if seat_white else my_out
+        if bool(room.get("quick")):
+            for side_white, side_out in ((True, w_out), (False, b_out)):
+                side_acc = m["white_account"] if side_white else m["black_account"]
+                if not side_acc:
+                    continue
+                arow = conn.execute(
+                    "SELECT * FROM accounts WHERE account_id = %s FOR UPDATE", (side_acc,)
+                ).fetchone()
+                if arow is None:
+                    continue
+                before = int(arow["bounty"])
+                if side_out == "abort":
+                    # Chiqqan tomon -40; qolgan tomon 0 (lekin tx yozuvi baribir kerak — payload uchun).
+                    delta = _abandon_delta(before) if (side_white == seat_white) else 0
+                elif side_out == "loss":
+                    delta = _abandon_delta(before)      # FIXED -40 (yuqori diapazonda ham)
+                else:
+                    delta = bounty_delta(before, side_out)
+                after = max(BOUNTY_FLOOR, before + delta)
+                tx = conn.execute(
+                    "INSERT INTO bounty_tx(account_id, match_id, result, delta, before, after, mode, opponent_id) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s) "
+                    "ON CONFLICT (account_id, match_id) DO NOTHING RETURNING id",
+                    (side_acc, code, side_out, delta, before, after, m["mode"],
+                     (m["black_account"] if side_white else m["white_account"]) or ""),
+                ).fetchone()
+                if tx is not None:
+                    stat = {"win": "wins", "loss": "losses"}.get(side_out, "")
+                    if stat:
+                        conn.execute(
+                            f"UPDATE accounts SET bounty = %s, peak_bounty = GREATEST(peak_bounty, %s), "
+                            f"{stat} = {stat} + 1, updated_at = now() WHERE account_id = %s",
+                            (after, after, side_acc),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE accounts SET bounty = %s, peak_bounty = GREATEST(peak_bounty, %s), "
+                            "updated_at = now() WHERE account_id = %s",
+                            (after, after, side_acc),
+                        )
+        conn.execute(
+            "UPDATE matches SET white_claim = COALESCE(white_claim, %s), "
+            "black_claim = COALESCE(black_claim, %s), status = 'confirmed', settled_at = now() "
+            "WHERE code = %s",
+            (w_out, b_out, code),
+        )
+        conn.execute("UPDATE rooms SET status = 'finished', updated_at = now() WHERE code = %s", (code,))
+        m = conn.execute("SELECT * FROM matches WHERE code = %s", (code,)).fetchone()
+        events = []
+        for s in (0, 1):
+            p = _db_result_payload(conn, code, s, room, m)
+            if p is not None:
+                events.append({"seat": s, "payload": p})
+        acc = _acc_public(acc_id)
+        conn.commit()
+        return {"status": "confirmed", "events": events, "account": acc, "aborted": aborted}
+
+
+def _db_set_bounty(account_id: str, value: int) -> dict | None:
+    """Dev/test: akkaunt Bounty'sini qo'lda o'rnatadi (peak_bounty kamida shu qiymat bo'ladi)."""
+    if not account_id or not _is_int(value) or value < BOUNTY_FLOOR or value > DEV_BOUNTY_MAX:
+        return None
+    with _connect() as conn:
+        row = conn.execute(
+            "UPDATE accounts SET bounty = %s, peak_bounty = GREATEST(peak_bounty, %s), updated_at = now() "
+            "WHERE account_id = %s RETURNING *",
+            (value, value, account_id),
+        ).fetchone()
+        conn.commit()
+    return dict(row) if row is not None else None
+
+
 # ---------------------------------------------------------------- xotiradagi ulanishlar
 
 class Hub:
@@ -1394,6 +1537,70 @@ async def _ws_session(ws: WebSocket, ip: str) -> None:
                             target = hub.rooms.get(sess.code, {}).get(s_i)
                             if target is not None:
                                 await _send(target, {"type": "result_disputed", "match_id": sess.code})
+                elif mtype == "abandon":
+                    # O'yinni tashlab ketish: {"type":"abandon","aborted"?,"moves"?,"account_token"?}
+                    # Yurishlar soni BAZADAN hisoblanadi (mijozning `aborted`/`moves` maydonlariga
+                    # ishonilmaydi): < ABANDON_ABORT_MOVES -> "abort", aks holda mag'lubiyat.
+                    if not guard.allow(ip, "abandon", RESULT_LIMIT):
+                        await _send(ws, {"type": "error", "code": "rate_limited"})
+                        continue
+                    if not sess.code or sess.seat < 0:
+                        await _send(ws, {"type": "error", "code": "not_in_room"})
+                        continue
+                    code = sess.code
+                    seat = sess.seat
+                    seat_token = sess.token
+                    await _bind_account(sess, msg, sess.name)
+                    played = len(await asyncio.to_thread(_db_moves, code))
+                    aborted = played < ABANDON_ABORT_MOVES
+                    res = await asyncio.to_thread(_db_abandon, code, seat, aborted)
+                    st = res["status"]
+                    if st == "bad_match":
+                        await _send(ws, {"type": "error", "code": "bad_match"})
+                        continue
+                    if st == "confirmed":
+                        # Raqibga yakun xabari: natija — RAQIB ko'zi bilan ("1" oq, "-1" qora, "0" durang).
+                        other_ws = hub.other(code, seat)
+                        if other_ws is not None:
+                            room_row, _rst = await asyncio.to_thread(_db_resume, code, seat_token)
+                            host_color = (room_row or {}).get("host_color") or "white"
+                            other_color = _seat_color(host_color, 1 - seat)
+                            res_txt = "0" if aborted else ("1" if other_color == "white" else "-1")
+                            await _send(other_ws, {"type": "relay", "data": {
+                                "type": "state", "status": "finished", "result": res_txt,
+                                "reason": "abort" if aborted else "abandon",
+                                "state": {"fen": ""},
+                            }})
+                        await _send_result_events(code, res.get("events", []))
+                    elif st == "duplicate":
+                        await _send_result_events(code, res.get("events", []))
+                    await _send(ws, {"type": "abandoned", "aborted": aborted, "status": st,
+                                     "account": res.get("account")})
+                    await detach_current()
+                elif mtype == "set_bounty":
+                    # Dev/test: {"type":"set_bounty","bounty":N,"account_token"?} — FAQAT "destroyer".
+                    if not guard.allow(ip, "account", ACCOUNT_LIMIT):
+                        await _send(ws, {"type": "error", "code": "rate_limited"})
+                        continue
+                    tok = _clean_token(msg.get("account_token"))
+                    if tok:
+                        row = await asyncio.to_thread(_db_account_get_or_create, tok, "")
+                    else:
+                        row = sess.account_row
+                    if row is None or str(row.get("name") or "").strip().lower() not in DEV_BOUNTY_ACCOUNTS:
+                        await _send(ws, {"type": "error", "code": "forbidden"})
+                        continue
+                    val = msg.get("bounty")
+                    if not _is_int(val) or val < BOUNTY_FLOOR or val > DEV_BOUNTY_MAX:
+                        await _send(ws, {"type": "error", "code": "bad_bounty"})
+                        continue
+                    updated = await asyncio.to_thread(_db_set_bounty, row["account_id"], int(val))
+                    if updated is None:
+                        await _send(ws, {"type": "error", "code": "server_error"})
+                        continue
+                    sess.account_id = updated["account_id"]
+                    sess.account_row = updated
+                    await _send(ws, _account_msg(updated))
                 elif mtype == "quick":
                     # Tezkor o'yin: eng yaqin Bounty, kutish bilan diapazon kengayadi.
                     if not guard.allow(ip, "quick", QUICK_LIMIT):
