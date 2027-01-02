@@ -22,6 +22,7 @@ Protokol (JSON matn, /ws):
             data.type == "state"  -> rooms.state yangilanadi
             data.type == "action" -> faqat relay (bazaga yozilmaydi); action:
                 "draw_offer" | "draw_accept" | "draw_decline" (durang taklifi)
+                "vs_profile" (VS intro: ism + base64 kichik avatar; <= 7200 belgi)
   C->S  {"type":"history"}                    <- {"type":"history","moves":[...]}
   C->S  {"type":"ping"}                       <- {"type":"pong"}
   C->S  {"type":"leave"}
@@ -1093,6 +1094,23 @@ def _valid_state(data: dict) -> bool:
     return True
 
 
+MAX_VS_NAME = 24
+MAX_VS_AVATAR = 7200
+
+
+def _valid_vs_profile(data: dict) -> bool:
+    """VS intro profili: qisqa ism + base64 kichik avatar (yoki bo'sh); faqat relay uchun."""
+    name = data.get("name", "")
+    avatar = data.get("avatar", "")
+    if not isinstance(name, str) or len(name) > MAX_VS_NAME:
+        return False
+    if not isinstance(avatar, str) or len(avatar) > MAX_VS_AVATAR:
+        return False
+    if avatar and not re.fullmatch(r"[A-Za-z0-9+/=]+", avatar):
+        return False
+    return True
+
+
 async def _send(ws: WebSocket | None, obj: dict) -> bool:
     """Yuboradi; muvaffaqiyatli bo'lsa True (ulanish uzilgan bo'lsa — False)."""
     if ws is None:
@@ -1492,8 +1510,13 @@ async def _ws_session(ws: WebSocket, ip: str) -> None:
                             _db_save_state, sess.code, data["state"], "finished", str(data["result"])
                         )
                     elif dtype == "action":
-                        # Durang taklifi/qabuli/rad etilishi — faqat raqibga relay (bazaga yozilmaydi).
-                        if str(data.get("action", "")) not in ("draw_offer", "draw_accept", "draw_decline"):
+                        # Durang taklifi/qabuli/rad etilishi va VS intro profili — faqat raqibga
+                        # relay (bazaga yozilmaydi).
+                        act = str(data.get("action", ""))
+                        ok = act in ("draw_offer", "draw_accept", "draw_decline")
+                        if act == "vs_profile" and _valid_vs_profile(data):
+                            ok = True
+                        if not ok:
                             await _send(ws, {"type": "error", "code": "bad_relay"})
                             continue
                     else:
