@@ -278,30 +278,11 @@ def _db_cleanup() -> None:
         conn.commit()
 
 
-# --- Bir martalik tozalash (2027-01): sinov/debug akkauntlari (test_ws.py: ALPHA2, BETA,
-# ABANDONA/B, LBALPHA/LBBETA va standart nomli "ACH Player") reytingdan butunlay olib tashlanadi.
-LEGACY_TEST_ACCOUNTS = (
-    "AC-ZS9CQSZ4", "AC-E9N72LJT", "AC-QDLRJDR9", "AC-9RDYYWF4",
-    "AC-NTPZ37SH", "AC-5W9KGEZ4", "AC-FF7ARZ7L",
-)
-
-
-def _db_remove_legacy_test_accounts(conn) -> int:
-    with conn.cursor() as cur:
-        cur.execute("DELETE FROM bounty_tx WHERE account_id = ANY(%s)", (list(LEGACY_TEST_ACCOUNTS),))
-        cur.execute("DELETE FROM farm_flags WHERE account_id = ANY(%s)", (list(LEGACY_TEST_ACCOUNTS),))
-        cur.execute("DELETE FROM accounts WHERE account_id = ANY(%s)", (list(LEGACY_TEST_ACCOUNTS),))
-        return cur.rowcount
-
-
 def init_db() -> None:
     with _connect() as conn:
         for stmt in SCHEMA:
             conn.execute(stmt)
-        removed = _db_remove_legacy_test_accounts(conn)
         conn.commit()
-    if removed:
-        print("[online] legacy test accounts removed:", removed, flush=True)
     _db_cleanup()
 
 
